@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -1904,6 +1905,94 @@ def _grabbed_volume(run, series, series_issues, filename):
     return volume
 
 
+_MARKER = r"(?:v(?:ol(?:ume)?s?)?|c(?:h(?:apter)?s?)?|p(?:ar)?t)[\W_]*\d+(?:\.\d+)?"
+_STATES_NUMBER = re.compile(r"(?<![a-z0-9])%s(?![a-z0-9])" % _MARKER, re.IGNORECASE)
+_STATES_RANGE = re.compile(r"(?<![a-z0-9])%s\s*-\s*(?!(?:19|20)\d\d(?!\d))\d+(?![a-z0-9])" % _MARKER, re.IGNORECASE)
+# A single number in brackets is a tag: "(c2c)", "(v2)", "(Team-V8)". "(part 1)" is not.
+_TAG = re.compile(r"[(\[](?![^()\[\]]*\bp(?:ar)?t(?![a-z]))[^()\[\]]*[)\]]", re.IGNORECASE)
+
+
+def _new_name_would_hide(filename, series_name):
+    """Whether the name states a range, a part, or a volume and a chapter: "v05-06", "c012 (part 1)", "v02 c012".
+
+    Or the series name has letters a file name cannot hold.
+    """
+    from comicarr.app.manga.manga_parser import outside_series_name
+
+    safe_name = common_strings.filesafe(series_name)
+    if sum(map(str.isalnum, safe_name)) != sum(map(str.isalnum, series_name)):
+        return True
+    stated = outside_series_name(os.path.splitext(filename)[0], series_name)
+    return _STATES_RANGE.search(stated) is not None or len(_STATES_NUMBER.findall(_TAG.sub(" ", stated))) > 1
+
+
+def _manga_library_name(series, series_issues, filename, *, volume=None, chapter=None):
+    """``<Series> v05`` or ``<Series> c012`` for a matched manga file.
+
+    ``filename`` comes back unchanged when a folder rescan would not read the
+    new name as the same volume or chapter.
+    """
+    from comicarr.app.manga.parse import parse_in_series_context
+
+    if volume is not None:
+        token = "v%s" % volume.zfill(2)
+    else:
+        whole, _, part = ("%g" % chapter).partition(".")
+        token = "c%s%s" % (whole.zfill(3), "." + part if part else "")
+    name = "%s %s%s" % (common_strings.filesafe(series["ComicName"]), token, os.path.splitext(filename)[1])
+    if getattr(runtime.current().config, "LOWERCASE_FILENAMES", False) is True:
+        name = name.lower()
+    read = parse_in_series_context(
+        name, series=series, filenames=[name], series_name=series["ComicName"], issues=series_issues
+    )
+    same = read is not None and (
+        read["chapter_number"] == chapter
+        if volume is None
+        else read["chapter_number"] is None and normalize_volume_number(read["volume_number"]) == volume
+    )
+    return name if same else filename
+
+
+def _holds_something_else(path, source):
+    """Whether ``path`` exists and is not the same book as ``source``.
+
+    A CBZ imported again may differ in its tags only. A copy that was cut off
+    is the start of ``source``. Other files must be identical.
+    """
+
+    def pages(name):
+        with zipfile.ZipFile(name) as archive:
+            return sorted((i.CRC, i.file_size) for i in archive.infolist() if not i.filename.endswith("ComicInfo.xml"))
+
+    if not os.path.lexists(path):
+        return False
+    try:
+        if _is_start_of(path, source):
+            return False
+        return pages(path) != pages(source)
+    except Exception:  # zipfile raises many kinds for an archive it cannot read
+        return True
+
+
+def _is_start_of(path, source):
+    """Whether ``source`` begins with everything in ``path``, or is identical."""
+    if os.path.getsize(path) > os.path.getsize(source):
+        return False
+    with open(path, "rb") as placed, open(source, "rb") as book:
+        while chunk := placed.read(1 << 20):
+            if chunk != book.read(len(chunk)):
+                return False
+    return True
+
+
+def _rescan_chapter(row):
+    """The chapter a folder rescan files this row under, or None."""
+    try:
+        return float(row["ChapterNumber"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
     """Post-process a downloaded manga release for ``run.context.comic_id``.
 
@@ -1990,6 +2079,7 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
     matched_issueids = []
     from comicarr.app.manga.parse import parse_in_series_context
 
+    rename_files = getattr(runtime.current().config, "RENAME_FILES", False) is True
     sibling_names = [os.path.basename(path) for path in manga_files]
     series_issues = db.select_all(select(issues).where(issues.c.ComicID == comic_id))
     reconcile = PostProcessReconcileStage(totals=deps.totals, foundsearch=deps.foundsearch)
@@ -2045,13 +2135,44 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
                 filepath = metatag_manga_file(run, deps, filepath, tag_issueid)
                 filename = os.path.basename(filepath)
 
-        if obfuscated and volume_number is not None:
-            # A folder rescan has only the name to go by.
-            filename = "%s v%s%s" % (
-                common_strings.filesafe(series_name),
-                volume_number.zfill(2),
-                os.path.splitext(filename)[1],
+        # A folder rescan has only the name to go by, and so do library apps.
+        placed_as = filename
+        # A file already in the series folder keeps its name, and so does a
+        # bare number: how "Title 12" is read is the series' own setting.
+        rename = (
+            rename_files
+            and parsed is not None
+            and not os.path.realpath(pre_tag_path).startswith(os.path.realpath(series_folder) + os.sep)
+            and not _new_name_would_hide(os.path.basename(pre_tag_path), series_name)
+            and all(
+                parse_in_series_context(
+                    os.path.basename(pre_tag_path),
+                    series={**comicnzb, "BareNumberMode": mode},
+                    filenames=sibling_names,
+                    series_name=series_name,
+                    issues=series_issues,
+                )
+                == parsed
+                for mode in ("volumes", "chapters")
             )
+        )
+        if volume_number is not None and (obfuscated or rename):
+            placed_as = _manga_library_name(comicnzb, series_issues, filename, volume=volume_number)
+        elif (
+            rename
+            and matching is not None
+            and parsed["chapter_number"] is not None
+            and _rescan_chapter(matching) == parsed["chapter_number"]
+        ):
+            placed_as = _manga_library_name(comicnzb, series_issues, filename, chapter=parsed["chapter_number"])
+        # A new name never replaces another file. A scrambled download does: no
+        # rescan could match it under its own name. A download the library already
+        # has under its release name replaces that file, as without renaming.
+        if obfuscated or not (
+            os.path.lexists(os.path.join(series_folder, filename))
+            or _holds_something_else(os.path.join(series_folder, placed_as), filepath)
+        ):
+            filename = placed_as
 
         dst = os.path.join(series_folder, filename)
 

@@ -14,9 +14,11 @@ these rows have to be searched, matched, imported and rescanned as volumes.
 Only the indexer's answer and the download client are faked.
 """
 
+import os
 import re
 import threading
 import types
+import zipfile
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
@@ -29,7 +31,12 @@ from comicarr.app.core import runtime
 from comicarr.app.core.context import AppContext
 from comicarr.app.core.db import get_engine, shutdown_engine
 from comicarr.app.core.tables import annuals, comics, issues, manga_volumes, metadata, rssdb, snatched
-from comicarr.app.downloads.postprocess_pipeline import PostProcessItemDeps, PostProcessRequest, process_download
+from comicarr.app.downloads.postprocess_pipeline import (
+    PostProcessItemDeps,
+    PostProcessRequest,
+    _manga_library_name,
+    process_download,
+)
 from comicarr.app.manga.acquisition import comicvine_volume_number
 from comicarr.app.manga.manga_parser import parse_manga_filename
 from comicarr.app.manga.rescan import rescan_manga_series
@@ -1013,3 +1020,343 @@ def test_a_series_of_chapters_keeps_its_file_names(tmp_path, comic_id, how, want
     if after == "Downloaded":
         assert {number: row["Location"] for number, row in rows.items()} == CHAPTER_FILES
     assert _rows(manga_volumes) == []
+
+
+# --- renaming ---------------------------------------------------------------
+
+
+def _library_files(tmp_path):
+    return sorted(path.name for path in (tmp_path / "manga").rglob("*") if path.is_file())
+
+
+def _chapter_series():
+    """A MangaDex series whose issue i5 is chapter 12."""
+    _set(comics, ComicID="md-900", MonitorMode="chapters")
+    _set(issues, ComicID="md-900", ChapterNumber="12", Issue_Number="12")
+
+
+def _import_chapter(folder, tmp_path):
+    _import(folder, tmp_path, comic_id="md-900", nzb_name="Example.c012.2004.Digital.Group")
+
+
+@pytest.fixture
+def renaming():
+    runtime.current().config.RENAME_FILES = True
+
+
+@pytest.mark.parametrize("mode", [None, "volumes", "chapters"])
+@pytest.mark.parametrize("name", RELEASES)
+def test_a_renamed_volume_is_found_again_in_every_bare_number_mode(tmp_path, renaming, name, mode):
+    _set(comics, BareNumberMode=mode)
+
+    _import(_download(tmp_path, name + ".pdf"), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.pdf"]
+    assert _rows(issues)[0]["Location"] == "Example v05.pdf"
+    assert _rows(manga_volumes)[0]["Location"] == "Example v05.pdf"
+    _set(issues, Status="Wanted", Location=None)
+    rescan_manga_series(_rows(comics)[0])
+    assert (_rows(issues)[0]["Status"], _rows(issues)[0]["Location"]) == ("Downloaded", "Example v05.pdf")
+
+
+@pytest.mark.parametrize("mode", [None, "volumes", "chapters"])
+@pytest.mark.parametrize(
+    "number, name, renamed",
+    [
+        ("12", "Example c012 (2004) (Digital) (Group).cbz", "Example c012.cbz"),
+        ("5.5", "Example c005.5 (2004) (Digital).cbz", "Example c005.5.cbz"),
+        ("1161", "Example - Chapter 1161 [Group].cbz", "Example c1161.cbz"),
+    ],
+)
+def test_a_renamed_chapter_is_found_again(tmp_path, renaming, number, name, renamed, mode):
+    _chapter_series()
+    _set(comics, BareNumberMode=mode)
+    _set(issues, ChapterNumber=number, Issue_Number=number)
+
+    _import_chapter(_download(tmp_path, name), tmp_path)
+
+    assert _library_files(tmp_path) == [renamed]
+    _set(issues, Status="Wanted", Location=None)
+    rescan_manga_series(_rows(comics)[0])
+    assert (_rows(issues)[0]["Status"], _rows(issues)[0]["Location"]) == ("Downloaded", renamed)
+
+
+def test_names_are_kept_when_renaming_is_off(tmp_path):
+    _import(_download(tmp_path, RELEASES[0] + ".pdf"), tmp_path)
+
+    assert _library_files(tmp_path) == [RELEASES[0] + ".pdf"]
+
+
+@pytest.mark.parametrize("mode", [None, "volumes"])
+def test_a_bare_number_keeps_its_name(tmp_path, renaming, mode):
+    _set(comics, BareNumberMode=mode)
+
+    _import(_download(tmp_path, "Example 005 (2004).cbz"), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example 005 (2004).cbz"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Example c012-014.cbz",
+        "Example c012-c014.cbz",
+        "Example c012 - 014 (2004).cbz",
+        "Example v02 c012.cbz",
+        "Example c012 (part 1).cbz",
+        "Example c012 pt.2.cbz",
+        "Example v02c012.cbz",
+        "Example c012+013.cbz",
+        "Example c012 & 013.cbz",
+        "Example c012~014.cbz",
+    ],
+)
+def test_a_chapter_file_that_states_more_keeps_its_name(tmp_path, renaming, name):
+    _chapter_series()
+
+    _import_chapter(_download(tmp_path, name), tmp_path)
+
+    assert _library_files(tmp_path) == [name]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Example v05 + v06 (2025).cbz",
+        "Example v05-06 (2025).cbz",
+        "Example Vol.5-6 (2025).cbz",
+        "Example v05+06 (2025).cbz",
+        "Example v05 & 06.cbz",
+        "Example Vol. 5~6.cbz",
+        "Example v05 (v05-06).cbz",
+    ],
+)
+def test_a_file_of_several_volumes_keeps_its_name(tmp_path, renaming, name):
+    _import(_download(tmp_path, name), tmp_path)
+
+    assert _library_files(tmp_path) == [name]
+
+
+@pytest.mark.parametrize("series", ["\u546a\u8853\u5efb\u6226 0", "20\u4e16\u7d00\u5c11\u5e74", "Example \u00bd"])
+def test_a_series_name_a_file_name_cannot_hold_keeps_the_release_name(tmp_path, renaming, series):
+    _set(comics, ComicName=series, ComicName_Filesafe=series)
+
+    _import(_download(tmp_path, series + " v05 (2004).cbz"), tmp_path)
+
+    assert _library_files(tmp_path) == [series + " v05 (2004).cbz"]
+
+
+@pytest.mark.parametrize("series, safe", [("Pok\u00e9mon", "Pokemon"), ("Vol. 2 Area C 5", "Vol. 2 Area C 5")])
+def test_accents_and_numbers_in_the_series_name_do_not_stop_the_rename(tmp_path, renaming, series, safe):
+    _set(comics, ComicName=series, ComicName_Filesafe=safe)
+
+    _import(_download(tmp_path, series + " v05 (2004).cbz"), tmp_path)
+
+    assert _library_files(tmp_path) == [safe + " v05.cbz"]
+
+
+def test_a_series_name_the_rescan_cannot_read_keeps_the_release_name(tmp_path, renaming):
+    _set(comics, ComicName="\u4f8b", ComicName_Filesafe="\u4f8b")
+
+    _import(_download(tmp_path, "\u4f8b v05 (2004).cbz"), tmp_path)
+
+    assert _library_files(tmp_path) == ["\u4f8b v05 (2004).cbz"]
+
+
+def test_a_number_the_rescan_reads_differently_keeps_the_release_name():
+    series = _rows(comics)[0]
+
+    assert _manga_library_name(series, [], "Example v05.5 (2004).cbz", volume="5.5") == "Example v05.5 (2004).cbz"
+    assert _manga_library_name(series, [], "Example c10000.25.cbz", chapter=10000.25) == "Example c10000.25.cbz"
+
+
+def test_two_files_of_one_download_never_share_a_name(tmp_path, renaming):
+    folder = _download(tmp_path, "Example v05 (2004) (A).pdf", "Example v05 (2004) (B).pdf")
+    (folder / "Example v05 (2004) (B).pdf").write_bytes(b"another scan")
+
+    _import(folder, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05 (2004) (B).pdf", "Example v05.pdf"]
+
+
+@pytest.mark.parametrize("name", ["Example v05 (2004) (Better).pdf", "Example Omnibus v05 (2004).pdf"])
+def test_a_new_name_never_replaces_another_file(tmp_path, renaming, name):
+    _import(_download(tmp_path, RELEASES[0] + ".pdf"), tmp_path)
+    [kept] = (tmp_path / "manga").rglob("*.pdf")
+    kept.write_bytes(b"the volume the library has")
+    if (tmp_path / RELEASES[1]).exists():
+        (tmp_path / RELEASES[1]).rename(tmp_path / "first")
+
+    _import(_download(tmp_path, name), tmp_path)
+
+    assert kept.read_bytes() == b"the volume the library has"
+    assert _library_files(tmp_path) == sorted(["Example v05.pdf", name])
+
+
+@pytest.mark.parametrize("rename_files", [False, True])
+def test_a_scrambled_download_still_replaces_the_volume(tmp_path, rename_files):
+    runtime.current().config.RENAME_FILES = rename_files
+    folder = tmp_path / "manga" / "Example"
+    folder.mkdir(parents=True)
+    _set(comics, ComicLocation=str(folder))
+    (folder / "Example v05.pdf").write_bytes(b"the old copy")
+
+    _import(_download(tmp_path, "abc123.pdf"), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.pdf"]
+    assert (folder / "Example v05.pdf").read_bytes() != b"the old copy"
+
+
+def test_a_second_pass_over_the_same_pdf_leaves_one_file(tmp_path, renaming):
+    runtime.current().config.FILE_OPTS = "copy"
+    folder = _download(tmp_path, RELEASES[0] + ".pdf")
+
+    _import(folder, tmp_path)
+    _import(folder, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.pdf"]
+
+
+@pytest.mark.parametrize("content", [b"volume", b"a better scan"])
+def test_a_book_the_library_has_under_its_release_name_is_not_added_twice(tmp_path, content):
+    runtime.current().config.FILE_OPTS = "copy"
+    folder = _download(tmp_path, RELEASES[0] + ".pdf")
+    _import(folder, tmp_path)
+
+    runtime.current().config.RENAME_FILES = True
+    (folder / (RELEASES[0] + ".pdf")).write_bytes(content)
+    _import(folder, tmp_path)
+
+    assert _library_files(tmp_path) == [RELEASES[0] + ".pdf"]
+    [book] = (tmp_path / "manga").rglob("*.pdf")
+    assert book.read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Example v05 (2004) (Digital) (c2c).cbz",
+        "Example v05 (2004) (Digital) (v2).cbz",
+        "Example v05 (2025) [Team-V8].cbz",
+        "Example.Vol.05.2026.HYBRID.MANGA.eBook-V1Z.cbz",
+    ],
+)
+def test_a_tag_that_looks_like_a_number_does_not_stop_the_rename(tmp_path, renaming, name):
+    _import(_download(tmp_path, name), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.cbz"]
+
+
+@pytest.mark.parametrize("name", ["Example - Chapter 12 (2025) (Group-C4).cbz", "Example c012 - 2025 (Digital).cbz"])
+def test_a_tag_or_year_does_not_stop_the_rename_of_a_chapter(tmp_path, renaming, name):
+    _chapter_series()
+
+    _import_chapter(_download(tmp_path, name), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example c012.cbz"]
+
+
+@pytest.mark.parametrize("size", [0, 100])
+def test_a_copy_that_was_cut_off_is_replaced_by_the_whole_file(tmp_path, renaming, size):
+    folder = tmp_path / "manga" / "Example"
+    folder.mkdir(parents=True)
+    _set(comics, ComicLocation=str(folder))
+    download = _download(tmp_path, "Example v05 (2004).cbz")
+    with zipfile.ZipFile(download / "Example v05 (2004).cbz", "w") as book:
+        book.writestr("001.jpg", b"page" * 500)
+    whole = (download / "Example v05 (2004).cbz").read_bytes()
+    (folder / "Example v05.cbz").write_bytes(whole[:size])
+
+    _import(download, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.cbz"]
+    assert (folder / "Example v05.cbz").read_bytes() == whole
+
+
+def test_an_archive_that_cannot_be_read_is_imported_under_its_own_name(tmp_path, renaming):
+    folder = tmp_path / "manga" / "Example"
+    folder.mkdir(parents=True)
+    _set(comics, ComicLocation=str(folder))
+    download = _download(tmp_path, "Example v05 (2004).cbz")
+    with zipfile.ZipFile(folder / "Example v05.cbz", "w") as book:
+        book.writestr("001.jpg", b"the volume the library has" * 50)
+    with zipfile.ZipFile(download / "Example v05 (2004).cbz", "w") as book:
+        book.writestr("\u00e9.jpg", b"page")
+    broken = (download / "Example v05 (2004).cbz").read_bytes().replace("\u00e9".encode(), b"\xff\xff")
+    (download / "Example v05 (2004).cbz").write_bytes(broken)
+
+    _import(download, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05 (2004).cbz", "Example v05.cbz"]
+    assert _rows(issues)[0]["Status"] == "Downloaded"
+
+
+def test_a_download_folder_named_like_the_series_folder_is_renamed(tmp_path, renaming):
+    (tmp_path / "manga" / "Example").mkdir(parents=True)
+    _set(comics, ComicLocation=str(tmp_path / "manga" / "Example"))
+    folder = tmp_path / "manga" / "Example downloads"
+    folder.mkdir()
+    (folder / "Example v05 (2004).pdf").write_bytes(b"volume")
+
+    _import(folder, tmp_path)
+
+    assert (tmp_path / "manga" / "Example" / "Example v05.pdf").exists()
+
+
+def test_a_chapter_the_rescan_files_elsewhere_keeps_its_name(tmp_path, renaming):
+    _chapter_series()
+    _set(issues, ChapterNumber=None)
+
+    _import_chapter(_download(tmp_path, "Example c012 (2004).cbz"), tmp_path)
+
+    assert _library_files(tmp_path) == ["Example c012 (2004).cbz"]
+
+
+@pytest.mark.parametrize("how", ["copy", "hardlink"])
+@pytest.mark.parametrize("tags", ["same", "new"])
+def test_a_second_pass_over_the_same_download_leaves_one_file(tmp_path, renaming, how, tags):
+    runtime.current().config.FILE_OPTS = how
+    folder = _download(tmp_path)
+    download = folder / "Example.v05.2004.Digital.Group.cbz"
+
+    for number in range(2):
+        with zipfile.ZipFile(tmp_path / "made.cbz", "w") as book:
+            book.writestr("001.jpg", b"page")
+            book.writestr("ComicInfo.xml", "tagged %s" % (number if tags == "new" else ""))
+        os.replace(tmp_path / "made.cbz", download)
+        _import(folder, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05.cbz"]
+
+
+@pytest.mark.parametrize("how", ["copy", "hardlink", "move"])
+def test_a_file_in_the_series_folder_keeps_its_name(tmp_path, renaming, how):
+    runtime.current().config.FILE_OPTS = how
+    folder = tmp_path / "manga" / "Example"
+    folder.mkdir(parents=True)
+    _set(comics, ComicLocation=str(folder))
+    (folder / "Example v05 (2004) (Digital).cbz").write_bytes(b"volume")
+
+    _import(folder, tmp_path)
+
+    assert _library_files(tmp_path) == ["Example v05 (2004) (Digital).cbz"]
+
+
+def test_the_name_ends_in_the_extension_the_tagger_left(tmp_path, renaming):
+    def to_cbz(_folder, issueid=None, filename=None):
+        target = tmp_path / "cache" / "Example.v05.2004.Digital.Group.cbz"
+        target.parent.mkdir()
+        target.write_bytes(b"tagged")
+        return str(target)
+
+    _import(_download(tmp_path, "Example.v05.2004.Digital.Group.cbr"), tmp_path, tag_file=to_cbz)
+
+    assert _library_files(tmp_path) == ["Example v05.cbz"]
+
+
+def test_lowercase_filenames_applies_to_a_renamed_volume(tmp_path, renaming):
+    runtime.current().config.LOWERCASE_FILENAMES = True
+
+    _import(_download(tmp_path, RELEASES[0] + ".pdf"), tmp_path)
+
+    assert _library_files(tmp_path) == ["example v05.pdf"]
