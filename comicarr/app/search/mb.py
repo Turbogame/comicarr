@@ -25,6 +25,7 @@ import platform
 import re
 import threading
 import time
+from collections import OrderedDict
 from xml.dom.minidom import parseString
 from xml.parsers.expat import ExpatError
 
@@ -134,8 +135,15 @@ def findComic(
     offset=None,
     sort=None,
     content_type=None,
+    page=None,
 ):
+    """Search the configured provider for a series, or ComicVine for a story arc.
+
+    ``page`` is a ComicVine answer that has already been fetched: its rows are
+    returned without the imprint check, and nothing is requested.
+    """
     search_start_time = time.time()
+    search_name = name
     logger.info(
         "[SEARCH PERFORMANCE] Starting search for: %s (limit=%s, offset=%s, sort=%s, content_type=%s)"
         % (name, limit, offset, sort, content_type)
@@ -150,6 +158,7 @@ def findComic(
     if (
         search_type != "story_arc"
         and not annual_check
+        and page is None
         and runtime.current().config.USE_METRON_SEARCH
         and runtime.current().metron_api
     ):
@@ -211,12 +220,26 @@ def findComic(
     if search_type is None:
         search_type = "volume"
 
+    if (
+        page is None
+        and isinstance(sort, str)
+        and sort in _WHOLE_LIST_SORTS
+        and search_type == "volume"
+        and limit is not None
+        and limit > 0
+        and (offset or 0) >= 0
+    ):
+        return _sorted_search(search_name, mode, issue, limityear, comicapi, comicquery, limit, offset or 0, sort)
+
     if limit is not None:
         page_offset = offset if offset is not None else 0
         page_limit = min(limit, 100)
 
-        logger.info("[PAGINATION] Fetching single page: limit=%d, offset=%d" % (page_limit, page_offset))
-        searched = pullsearch(comicapi, comicquery, page_offset, search_type, sort=sort, limit=page_limit)
+        if page is None:
+            logger.info("[PAGINATION] Fetching single page: limit=%d, offset=%d" % (page_limit, page_offset))
+            searched = pullsearch(comicapi, comicquery, page_offset, search_type, sort=sort, limit=page_limit)
+        else:
+            searched = page
         if searched is None:
             return {
                 "results": [],
@@ -522,8 +545,8 @@ def findComic(
                         except Exception:
                             xmldeck = "None"
 
-                        IMPRINT_PUBLISHERS = ["Marvel", "DC Comics", "Image Comics"]
-                        if not runtime.current().config.CV_SKIP_IMPRINT_VALIDATION and xmlpub in IMPRINT_PUBLISHERS:
+                        # A fetched page skips this: _sorted_search checks the rows it returns.
+                        if page is None and _checks_imprint(xmlpub):
                             givb = cv.get_imprint_volume_and_booktype(
                                 True,
                                 xmlYr,
@@ -610,6 +633,236 @@ def findComic(
         }
     else:
         return comiclist
+
+
+# ComicVine ignores sort=start_year and sort=count_of_issues. For these the whole
+# result list is read, one ComicVine page per request, and sorted here.
+_WHOLE_LIST_SORTS = {
+    "start_year:desc": ("comicyear", True),
+    "start_year:asc": ("comicyear", False),
+    "count_of_issues:desc": ("issues", True),
+    "count_of_issues:asc": ("issues", False),
+}
+_CV_PAGE_SIZE = 100
+# ComicVine allows 200 requests an hour; the longest list takes 50 of them.
+_LISTING_MAX_RESULTS = 5000
+_LISTINGS_KEPT = 3
+_LISTING_TTL = 30 * 60
+# The browser asks for the next page half a second after each answer, so a list
+# that was not asked for in this many seconds has been left.
+_LISTING_IN_USE = 10
+_LISTING_ERROR_HOLD = 60
+_IMPRINT_PUBLISHERS = ("Marvel", "DC Comics", "Image Comics")
+
+_PAGE_MISSING = (
+    "Comic Vine did not return page %d of the results, so they cannot be sorted. "
+    "Reload this page in a minute to try again, or later if Comic Vine's hourly request limit is used up."
+)
+_PAGE_UNREADABLE = (
+    "Comicarr could not read page %d of Comic Vine's results, so they cannot be sorted. "
+    "Reload this page in a minute to try again, or sort by name."
+)
+
+_listings = OrderedDict()
+_listings_lock = threading.Lock()
+
+
+class _Listing:
+    """Every result of one ComicVine search, filled one page at a time."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.error = None
+        self.error_at = 0
+        self.clear()
+
+    def __enter__(self):
+        self.lock.acquire()
+
+    def __exit__(self, *_exc):
+        self.used = time.monotonic()
+        self.lock.release()
+
+    def clear(self):
+        self.rows = []
+        self.ids = set()
+        self.total = None
+        self.read = 0
+
+    @property
+    def complete(self):
+        return self.total is not None and self.read >= self.total
+
+    def being_read(self, now):
+        return self.lock.locked() or (not self.complete and now - self.used < _LISTING_IN_USE)
+
+
+def _listing_for(key):
+    """The list for this search, or None while every place is taken by a list that is being read."""
+    now = time.monotonic()
+    with _listings_lock:
+        for old, kept in list(_listings.items()):
+            if now - kept.used > _LISTING_TTL:
+                del _listings[old]
+        listing = _listings.get(key)
+        if listing is None:
+            if len(_listings) >= _LISTINGS_KEPT:
+                # Least recently used first.
+                idle = next((old for old, kept in _listings.items() if not kept.being_read(now)), None)
+                if idle is None:
+                    return None
+                del _listings[idle]
+            listing = _listings[key] = _Listing()
+        listing.used = now
+        _listings.move_to_end(key)
+        return listing
+
+
+def _first_text(dom, tag):
+    nodes = dom.getElementsByTagName(tag)
+    return nodes[0].firstChild.wholeText.strip() if nodes and nodes[0].firstChild else ""
+
+
+def _read_next_page(listing, name, mode, issue, limityear, comicapi, comicquery):
+    """Read one more ComicVine page into the listing. Returns an error text, or None."""
+    missing = _PAGE_MISSING % (listing.read // _CV_PAGE_SIZE + 1)
+    dom = pullsearch(comicapi, comicquery, listing.read, "volume", limit=_CV_PAGE_SIZE)
+    if dom is None:
+        return missing
+    status = _first_text(dom, "status_code")
+    total = _first_text(dom, "number_of_total_results")
+    if status == "100":
+        return "Comic Vine rejected the API key. Check it in Settings → Sources and keys."
+    if status != "1" or not total.isdecimal():
+        return missing
+    total = int(total)
+    if listing.total is None:
+        if total > _LISTING_MAX_RESULTS:
+            return (
+                "Comic Vine has %d results for this search. Sorting by year or issue count works for up to %d: "
+                "add a word to narrow the search, or sort by name." % (total, _LISTING_MAX_RESULTS)
+            )
+        listing.total = total
+    # Checked on ComicVine's own rows: findComic leaves out ignored publishers.
+    ids = [
+        child.firstChild.wholeText
+        for volume in dom.getElementsByTagName("volume")
+        for child in volume.childNodes
+        if child.nodeName == "id" and child.firstChild
+    ]
+    if total != listing.total or len(set(ids)) != len(ids) or not listing.ids.isdisjoint(ids):
+        listing.clear()
+        return (
+            "Comic Vine's results changed while they were being read, so they cannot be sorted. "
+            "Reload this page in a minute to start again, or sort by name."
+        )
+    if len(ids) != min(_CV_PAGE_SIZE, total - listing.read):
+        return missing
+    found = findComic(name, mode, issue, limityear=limityear, limit=_CV_PAGE_SIZE, offset=listing.read, page=dom)
+    listing.rows.extend(found["results"])
+    listing.ids.update(ids)
+    listing.read += _CV_PAGE_SIZE
+    return None
+
+
+def _sort_number(row, field):
+    """The row's year or issue count, or 0 when it is unknown."""
+    value = str(row[field] or "")
+    if field == "comicyear" and len(value) != 4:
+        # "198?" reaches here as "198".
+        return 0
+    return int(value) if value.isdecimal() else 0
+
+
+def _checks_imprint(publisher):
+    return not runtime.current().config.CV_SKIP_IMPRINT_VALIDATION and publisher in _IMPRINT_PUBLISHERS
+
+
+def _with_imprint(row):
+    """The row with the publisher's imprint, volume and book type, as findComic fills them in."""
+    if not _checks_imprint(row["publisher"]):
+        return row
+    givb = cv.get_imprint_volume_and_booktype(
+        True,
+        row["comicyear"],
+        row["publisher"],
+        row["firstissueid"],
+        row["description"],
+        row["deck"],
+        False,
+        issue_count=row["issues"],
+        series_name=row["name"],
+    )
+    checked = {
+        "type": givb["Type"],
+        "volume": givb["ComicVersion"],
+        "publisher": givb["ComicPublisher"],
+        "imprint": givb["PublisherImprint"],
+    }
+    checked = {field: None if value == "None" else value for field, value in checked.items()}
+    if givb["ComicDescription"] != "None":
+        checked["description"] = givb["ComicDescription"]
+    return dict(row, **checked)
+
+
+def _sorted_search(name, mode, issue, limityear, comicapi, comicquery, limit, offset, sort):
+    """One page of a ComicVine search sorted by year or issue count over every result.
+
+    Reads at most one ComicVine page. Until the list is whole the answer has no
+    results and says in ``sorting`` how far it is; the caller asks again.
+    """
+    key = (
+        tuple(comicquery),
+        str(issue),
+        str(limityear),
+        str(runtime.current().config.IGNORED_PUBLISHERS),
+        comicapi,
+    )
+    listing = _listing_for(key)
+    if listing is None:
+        return {
+            "error": "Comicarr is already reading the results of %d other searches to sort them. "
+            "Reload this page when one of them has finished, or sort by name." % _LISTINGS_KEPT
+        }
+    with listing:
+        if listing.error and time.monotonic() - listing.error_at < _LISTING_ERROR_HOLD:
+            return {"error": listing.error}
+        listing.error = None
+        if not listing.complete:
+            try:
+                listing.error = _read_next_page(listing, name, mode, issue, limityear, comicapi, comicquery)
+            except Exception as e:
+                logger.error("[SEARCH] Could not read the results for %s: %s" % (name, e))
+                listing.error = _PAGE_UNREADABLE % (listing.read // _CV_PAGE_SIZE + 1)
+            if listing.error:
+                listing.error_at = time.monotonic()
+                logger.warn("[SEARCH] %s" % listing.error)
+                return {"error": listing.error}
+        if not listing.complete:
+            return {
+                "results": [],
+                "pagination": {"total": 0, "limit": limit, "offset": offset, "returned": 0},
+                "sorting": {
+                    "read": listing.read // _CV_PAGE_SIZE,
+                    "pages": (listing.total + _CV_PAGE_SIZE - 1) // _CV_PAGE_SIZE,
+                    "total": listing.total,
+                },
+            }
+        rows = listing.rows
+
+    field, descending = _WHOLE_LIST_SORTS[sort]
+    known = [row for row in rows if _sort_number(row, field)]
+    known.sort(key=lambda row: _sort_number(row, field), reverse=descending)
+    ordered = known + [row for row in rows if not _sort_number(row, field)]
+    library = listLibrary()
+    results = [
+        dict(_with_imprint(row), haveit=haveit_for_comicvine(row["comicid"], library))
+        for row in ordered[offset : offset + min(limit, _CV_PAGE_SIZE)]
+    ]
+    return {
+        "results": results,
+        "pagination": {"total": len(rows), "limit": limit, "offset": offset, "returned": len(results)},
+    }
 
 
 def storyarcinfo(xmlid):

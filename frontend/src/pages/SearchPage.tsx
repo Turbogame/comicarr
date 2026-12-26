@@ -151,9 +151,11 @@ export default function SearchPage() {
     urlSize,
   );
   const activeSearch = searchMode === "manga" ? mangaSearch : comicSearch;
-  const { data, isLoading, error } = activeSearch;
+  const { data, error } = activeSearch;
+  const sorting = data?.sorting;
+  const isLoading = activeSearch.isLoading || (!!sorting && !error);
   const searchResults = data?.results || [];
-  const pagination = data?.pagination;
+  const pagination = sorting ? undefined : data?.pagination;
   const sortOptions = SORT_OPTIONS[searchMode];
 
   const handleSearch = (e: React.FormEvent<HTMLFormElement>) => {
@@ -399,6 +401,11 @@ export default function SearchPage() {
 
       {/* Results area — full-bleed, and the only thing that scrolls. */}
       <div ref={resultsRef} className="flex-1 min-h-0 overflow-auto">
+        {sorting && !error && (
+          <p className="px-8 pt-4 text-[13px] text-foreground-2">
+            {t`Comic Vine can't sort by year or issue count, so Comicarr is reading all ${ph({ total: sorting.total })} results first: page ${ph({ read: sorting.read })} of ${ph({ pages: sorting.pages })}.`}
+          </p>
+        )}
         {isLoading &&
           (isGridView ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 px-8 py-4">

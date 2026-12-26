@@ -764,7 +764,8 @@ def rename_param(comicid, comicname, issue, ofilename, comicyear=None, issueid=N
         month = naming_date[5:7].replace("-", "").strip()
     month_name = fullmonth(month) if month.isdigit() else None
     if month_name is None:
-        month_name = "None"
+        # Empty, not "None": a skipped "$monthname" would be cut down to "name" by "$month".
+        month_name = ""
 
     if comversion is None:
         comversion = "None"
@@ -1549,7 +1550,7 @@ def _ddl_downloader_loop(queue, link_type_failure, active_item):
                 ddl_cleanup(item["id"])
             else:
                 if item["site"] == "DDL(GetComics)":
-                    # Before the row says Failed, so a stop in between cannot leave the pack's issues Snatched.
+                    # The pack's claims are only in memory: a restart before this line leaves its issues Snatched.
                     # Not for a post split into several downloads: its issues are claimed under the post's id.
                     reverse_the_pack_snatch(item["id"], item["comicid"])
                     nval = {"status": "Failed", "updated_date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}

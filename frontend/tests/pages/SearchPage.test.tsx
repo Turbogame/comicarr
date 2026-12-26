@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import userEvent from "@testing-library/user-event";
+import { focusManager } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "../test-utils";
 import SearchPage from "@/pages/SearchPage";
 import { http, HttpResponse } from "msw";
@@ -309,5 +310,106 @@ describe("SearchPage page size", () => {
     await user.click(await screen.findByRole("button", { name: /manga/i }));
     await waitFor(() => expect(requests).toHaveLength(3));
     expect(requests[2]).toMatchObject({ name: "another", limit: 50 });
+  });
+});
+
+describe("SearchPage sorting by year or issue count", () => {
+  const row = {
+    comicid: "1",
+    name: "Example Series",
+    comicyear: "2024",
+    publisher: "Example House",
+    issues: "4",
+  };
+  const reading = (read: number) =>
+    HttpResponse.json({
+      results: [],
+      pagination: { total: 0, limit: 20, offset: 0, returned: 0 },
+      sorting: { read, pages: 3, total: 240 },
+    });
+  const route = "/search?q=example&type=comic&sort=year_desc";
+
+  it("asks again until every result is read, then shows the sorted page", async () => {
+    const sorts: unknown[] = [];
+    server.use(
+      http.post("/api/search/comics", async ({ request }) => {
+        sorts.push(((await request.json()) as { sort?: string }).sort);
+        return sorts.length < 3
+          ? reading(sorts.length)
+          : HttpResponse.json({
+              results: [row],
+              pagination: { total: 238, limit: 20, offset: 0, returned: 1 },
+            });
+      }),
+    );
+    render(<SearchPage />, { useMemoryRouter: true, route });
+
+    expect(
+      await screen.findByText(/reading all 240 results first: page 1 of 3/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No results for/)).toBeNull();
+    expect(screen.queryByText("0 results")).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "Pagination" })).toBeNull();
+
+    expect(
+      await screen.findByText("Example Series", {}, { timeout: 4000 }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/reading all/)).toBeNull();
+    expect(screen.getByText("238 results")).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(sorts).toEqual(Array(3).fill("start_year:desc"));
+  });
+
+  it("stops asking and says why when a page of results can't be read", async () => {
+    let requests = 0;
+    server.use(
+      http.get("/api/config", () =>
+        HttpResponse.json({
+          comicvine_enabled: true,
+          comicvine_api_set: true,
+        }),
+      ),
+      http.post("/api/search/comics", () => {
+        requests += 1;
+        return requests === 1
+          ? reading(1)
+          : HttpResponse.json({ detail: "Page 2 is missing" }, { status: 400 });
+      }),
+    );
+    render(<SearchPage />, { useMemoryRouter: true, route });
+
+    expect(
+      await screen.findByText("Page 2 is missing", {}, { timeout: 4000 }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/reading all/)).toBeNull();
+    expect(screen.queryByText(/No results for/)).toBeNull();
+    expect(screen.queryByText("0–0 of 0")).toBeNull();
+    expect(document.querySelector(".animate-pulse")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(requests).toBe(2);
+  });
+
+  it("keeps asking in a tab that is in the background", async () => {
+    let requests = 0;
+    server.use(
+      http.post("/api/search/comics", () => {
+        requests += 1;
+        return requests < 3
+          ? reading(requests)
+          : HttpResponse.json({
+              results: [row],
+              pagination: { total: 238, limit: 20, offset: 0, returned: 1 },
+            });
+      }),
+    );
+    focusManager.setFocused(false);
+    try {
+      render(<SearchPage />, { useMemoryRouter: true, route });
+      expect(
+        await screen.findByText("Example Series", {}, { timeout: 4000 }),
+      ).toBeTruthy();
+    } finally {
+      focusManager.setFocused(undefined);
+    }
   });
 });

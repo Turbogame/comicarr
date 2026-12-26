@@ -2640,6 +2640,10 @@ msgstr "Der Comic-Vine-API-Schlüssel muss 40 Zeichen lang sein"
 msgid "Comic Vine API key required"
 msgstr "Comic-Vine-API-Schlüssel erforderlich"
 
+#: src/pages/SearchPage.tsx
+msgid "Comic Vine can't sort by year or issue count, so Comicarr is reading all {total} results first: page {read} of {pages}."
+msgstr "Comic Vine kann nicht nach Jahr oder Anzahl der Ausgaben sortieren, deshalb liest Comicarr zuerst alle {total} Ergebnisse: Seite {read} von {pages}."
+
 #: src/components/settings/ApiTab.tsx
 msgid "Comic Vine Only"
 msgstr "Nur Comic Vine"

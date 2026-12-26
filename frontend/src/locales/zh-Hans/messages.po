@@ -2640,6 +2640,10 @@ msgstr "Comic Vine API 密钥必须为 40 个字符"
 msgid "Comic Vine API key required"
 msgstr "需要 Comic Vine API 密钥"
 
+#: src/pages/SearchPage.tsx
+msgid "Comic Vine can't sort by year or issue count, so Comicarr is reading all {total} results first: page {read} of {pages}."
+msgstr "Comic Vine 无法按年份或期数排序，因此 Comicarr 会先读取全部 {total} 条结果：第 {read} 页，共 {pages} 页。"
+
 #: src/components/settings/ApiTab.tsx
 msgid "Comic Vine Only"
 msgstr "仅 Comic Vine"
