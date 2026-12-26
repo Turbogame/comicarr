@@ -38,6 +38,7 @@ from comicarr.app.metadata import tagging
 from comicarr.app.search import engine as search
 from comicarr.app.search import interactive, rss_feeds
 from comicarr.app.search.evaluation import _VOLUME_THEN_YEAR, EvaluationSession
+from tests.fakes.pipeline import comic_archive
 
 VOLUME_FIVE = "Example v05 (2004) (Digital) (Group)"
 # Posted before the street date ComicVine records for the volume.
@@ -541,7 +542,7 @@ def test_an_automatic_search_is_snatched_and_imported_as_the_issue(indexer, clie
 
     download = tmp_path / "download"
     download.mkdir()
-    (download / "Example v05 (2004) (Digital).cbz").write_bytes(b"volume five")
+    (download / "Example v05 (2004) (Digital).cbz").write_bytes(comic_archive())
     tagged = _import(download, tmp_path)
 
     issue = _rows(issues)[0]
@@ -592,7 +593,7 @@ def _import(
 def test_a_file_named_like_its_release_is_the_volume(tmp_path, name, how):
     folder = tmp_path / "files"
     folder.mkdir()
-    (folder / (name + ".cbz")).write_bytes(b"volume five")
+    (folder / (name + ".cbz")).write_bytes(comic_archive())
 
     if how == "import":
         assert _import(folder, tmp_path) == ["i5"]
