@@ -1694,6 +1694,10 @@ msgstr "كل الأسطر"
 msgid "All responding"
 msgstr "الكل يستجيب"
 
+#: src/pages/SearchPage.tsx
+msgid "All results are read."
+msgstr "تمت قراءة جميع النتائج."
+
 #: src/pages/SeriesDetailPage.tsx
 msgid "Allow packs"
 msgstr "السماح بالحزم"
@@ -2639,10 +2643,6 @@ msgstr "يجب أن يتكون مفتاح Comic Vine API من 40 حرفًا"
 #: src/pages/SearchPage.tsx
 msgid "Comic Vine API key required"
 msgstr "مفتاح Comic Vine API مطلوب"
-
-#: src/pages/SearchPage.tsx
-msgid "Comic Vine can't sort by year or issue count, so Comicarr is reading all {total} results first: page {read} of {pages}."
-msgstr "لا يستطيع Comic Vine الفرز حسب السنة أو عدد الأعداد، لذلك يقرأ Comicarr أولاً جميع النتائج وعددها {total}: الصفحة {read} من {pages}."
 
 #: src/components/settings/ApiTab.tsx
 msgid "Comic Vine Only"
@@ -8862,6 +8862,10 @@ msgstr "عرض الرسالة كاملة"
 msgid "Show the whole week"
 msgstr "عرض الأسبوع كاملًا"
 
+#: src/pages/SearchPage.tsx
+msgid "Show them in order"
+msgstr "عرضها بالترتيب"
+
 #: src/components/settings/InterfaceTab.tsx
 msgid "Show your library's covers behind the sign-in form. Anyone who can reach the sign-in page sees them. Series rated adult are always left out; unrated series can appear."
 msgstr "اعرض أغلفة مكتبتك خلف نموذج تسجيل الدخول. يراها كل من يصل إلى صفحة تسجيل الدخول. تُستبعد دائمًا السلاسل المصنفة للبالغين؛ وقد تظهر السلاسل غير المصنفة."
@@ -8999,6 +9003,14 @@ msgstr "ترتيب النتائج"
 #: src/components/series/SeriesFilters.tsx
 msgid "sort: <0>{sortLabel}</0>"
 msgstr "الترتيب: <0>{sortLabel}</0>"
+
+#: src/pages/SearchPage.tsx
+msgid "Sorted among the {read} of {total} results read so far."
+msgstr "الترتيب ضمن {read} من أصل {total} من النتائج المقروءة حتى الآن."
+
+#: src/pages/SearchPage.tsx
+msgid "Sorted among the {read} of {total} results that were read. {reason}"
+msgstr "الترتيب ضمن {read} من أصل {total} من النتائج التي تمت قراءتها. {reason}"
 
 #: src/components/ai-elements/attachments.tsx
 msgid "Source"
@@ -10096,6 +10108,10 @@ msgstr "فحص التحديث"
 #: src/components/ai/ChatActionCard.tsx
 msgid "Update failed"
 msgstr "فشل التحديث"
+
+#: src/pages/SearchPage.tsx
+msgid "Update list"
+msgstr "تحديث القائمة"
 
 #: src/lib/updateStatus.ts
 msgid "Update status is unavailable"

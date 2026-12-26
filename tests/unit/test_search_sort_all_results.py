@@ -7,8 +7,9 @@
 #  the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
 
-"""ComicVine ignores a sort by year or issue count, so these sorts read every
-result, one ComicVine page per request, and never show a list that isn't whole."""
+"""ComicVine ignores a sort by year or issue count. These sorts answer at once with
+the best of ComicVine's first page, read one more page per request, and say how
+much was read until the order covers every result."""
 
 import threading
 from types import SimpleNamespace
@@ -29,11 +30,12 @@ VOLUME = (
 
 
 class FakeComicVine:
-    """Serves ``total`` invented volumes in ID order, whatever ``sort`` says."""
+    """Serves ``total`` invented volumes by ID; ``id:desc`` is the only sort it knows."""
 
     def __init__(self, total):
         self.total = total
         self.offsets = []
+        self.asked = []
         self.status = 1
         self.total_tag = "<number_of_total_results>%d</number_of_total_results>"
         self.edit = lambda ids: ids
@@ -53,8 +55,11 @@ class FakeComicVine:
     def get(self, url, **_kwargs):
         query = parse_qs(urlparse(url).query)
         offset, limit = int(query["offset"][0]), int(query["limit"][0])
+        sort = query.get("sort", [None])[0]
         self.offsets.append(offset)
-        ids = self.edit(list(range(offset + 1, min(offset + limit, self.total) + 1)))
+        self.asked.append((offset, limit, sort))
+        ids = list(range(1, self.total + 1))
+        ids = self.edit((ids[::-1] if sort == "id:desc" else ids)[offset : offset + limit])
         volumes = "".join(VOLUME % (n, n, self.year(n), self.count(n), self.publisher(n), n) for n in ids)
         answer = "<response><status_code>%d</status_code>%s<results>%s</results></response>" % (
             self.status,
@@ -93,6 +98,9 @@ def clock(monkeypatch):
     return now
 
 
+NEWEST_FIRST = ("start_year:desc", "count_of_issues:asc")
+
+
 def ask(sort="start_year:desc", limit=20, offset=0, name="example", type_="comic"):
     return find_comic(SimpleNamespace(config=None), name, type_=type_, limit=limit, offset=offset, sort=sort)
 
@@ -102,7 +110,6 @@ def ask_until_whole(**kwargs):
         answer = ask(**kwargs)
         if "sorting" not in answer:
             return answer
-        assert answer["results"] == []
     raise AssertionError("the list never became whole")
 
 
@@ -124,21 +131,63 @@ def test_every_result_is_sorted_across_pages(comicvine, sort, value, sign, size)
         assert page["pagination"]["total"] == 225  # ignored publishers don't count
         found += [int(row["comicid"]) for row in page["results"]]
 
-    # Unknown values last; equal ones in ComicVine's own order.
+    # Unknown values last; equal ones from the end the sort is read from.
+    newest_first = -1 if sort in NEWEST_FIRST else 1
     kept = [n for n in range(1, 251) if n % 10]
-    assert found == sorted(kept, key=lambda n: (not value(n), sign * int(value(n) or 0)))
-    assert comicvine.offsets == [0, 100, 200]
+    assert found == sorted(kept, key=lambda n: (not value(n), sign * int(value(n) or 0), newest_first * n))
+    assert comicvine.offsets == [0, 20, 120, 220]
 
 
-def test_each_request_reads_one_page_and_says_how_far_it_is(comicvine):
-    assert ask()["sorting"] == {"read": 1, "pages": 3, "total": 250}
-    assert ask()["sorting"] == {"read": 2, "pages": 3, "total": 250}
-    assert len(ask()["results"]) == 20
+@pytest.mark.parametrize("sort", ["start_year:desc", "start_year:asc", "count_of_issues:desc", "count_of_issues:asc"])
+@pytest.mark.parametrize("size", [20, 50, 100])
+def test_the_first_answer_costs_one_page_of_the_size_asked_for(comicvine, sort, size):
+    answer = ask(sort=sort, limit=size)
+    assert comicvine.asked == [(0, size, "id:desc" if sort in NEWEST_FIRST else None)]
+    assert len(answer["results"]) == size * 9 // 10  # without the ignored publishers
+    assert answer["sorting"] == {"read": size, "total": 250}
+
+
+def test_each_request_reads_one_more_page_and_says_how_much_was_read(comicvine):
+    found = []
+    for read in [20, 120, 220]:
+        answer = ask(offset=40)
+        assert answer["sorting"] == {"read": read, "total": 250}
+        # The best of what was read, always from the top: there are no pages yet.
+        best = [n for n in range(251 - read, 251) if n % 10]
+        best.sort(key=lambda n: (-int(FakeComicVine.year(n) or 0), -n))
+        assert [int(row["comicid"]) for row in answer["results"]] == best[:20]
+        assert answer["pagination"]["offset"] == 0
+        found.append(answer["results"])
+    whole = ask(offset=40)
+    assert "sorting" not in whole
+    assert whole["pagination"] == {"total": 225, "limit": 20, "offset": 40, "returned": 20}
+    assert comicvine.asked == [(0, 20, "id:desc"), (20, 100, "id:desc"), (120, 100, "id:desc"), (220, 100, "id:desc")]
+
+
+def test_another_sort_of_the_same_search_starts_from_what_was_read(comicvine):
+    ask()
+    ask()
+    answer = ask(sort="count_of_issues:desc")
+    assert answer["sorting"] == {"read": 120, "total": 250}
+    assert len(answer["results"]) == 20
+    assert comicvine.offsets == [0, 20]
+    assert ask(sort="count_of_issues:desc")["sorting"]["read"] == 220
+    assert {asked[2] for asked in comicvine.asked} == {"id:desc"}
+
+
+def test_another_sort_does_not_wait_for_the_page_being_read(comicvine):
+    ask()
+    with next(iter(mb._listings.values())):
+        answers = []
+        other = threading.Thread(target=lambda: answers.append(ask(sort="start_year:asc")), daemon=True)
+        other.start()
+        other.join(5)
+        assert [answer["sorting"]["read"] for answer in answers] == [20]
 
 
 def test_a_search_with_one_page_is_sorted_at_once(comicvine):
-    comicvine.total = 60
-    assert len(ask()["results"]) == 20
+    comicvine.total = 20
+    assert "sorting" not in ask()
     comicvine.total = 0
     assert ask(name="nothing")["results"] == []
 
@@ -170,30 +219,37 @@ def unreadable_row(_comicvine, broken):
 @pytest.mark.parametrize(
     "fail, requests, reason",
     [
-        (no_answer, 0, "Comic Vine did not return page 2"),
-        (no_total, 1, "Comic Vine did not return page 2"),
-        (bad_status, 1, "Comic Vine did not return page 2"),
-        (short_page, 1, "Comic Vine did not return page 2"),
-        (limiter_fails, 0, "Comicarr could not read page 2"),
-        (unreadable_row, 1, "Comicarr could not read page 2"),
+        (no_answer, 0, "Comic Vine did not answer"),
+        (no_total, 1, "Comic Vine did not answer"),
+        (bad_status, 1, "Comic Vine did not answer"),
+        (short_page, 1, "Comic Vine did not answer"),
+        (limiter_fails, 0, "Comicarr could not read"),
+        (unreadable_row, 1, "Comicarr could not read"),
     ],
 )
-def test_a_page_that_fails_is_read_again_after_a_pause(comicvine, clock, fail, requests, reason):
-    ask()
+def test_a_page_that_fails_keeps_the_rows_and_is_read_again_after_a_pause(comicvine, clock, fail, requests, reason):
+    rows = ask()["results"]
     with pytest.MonkeyPatch.context() as broken:
         fail(comicvine, broken)
-        assert reason in ask()["error"]
-    assert reason in ask()["error"]
-    assert comicvine.offsets == [0] + [100] * requests
+        failed = ask()
+    for answer in [failed, ask()]:
+        assert answer["results"] == rows
+        assert reason in answer["sorting"].pop("error")
+        assert answer["sorting"] == {"read": 20, "total": 250}
+    # Another sort says so too, and asks ComicVine nothing.
+    assert reason in ask(sort="start_year:asc")["sorting"]["error"]
+    assert comicvine.offsets == [0] + [20] * requests
 
     clock[0] += 61
+    # A sort chosen now shows what there is, and leaves the browser asking.
+    assert ask(sort="count_of_issues:asc")["sorting"] == {"read": 20, "total": 250}
     assert len(ask_until_whole()["results"]) == 20
-    assert comicvine.offsets == [0] + [100] * requests + [100, 200]
+    assert comicvine.offsets == [0] + [20] * requests + [20, 120, 220]
 
 
 def test_no_answer_to_the_first_request_is_an_error(comicvine, monkeypatch):
     no_answer(comicvine, monkeypatch)
-    assert "Comic Vine did not return page 1" in ask()["error"]
+    assert "Comic Vine did not answer" in ask()["error"]
 
 
 def test_a_rejected_api_key_says_so_until_the_key_changes(comicvine, monkeypatch):
@@ -202,31 +258,39 @@ def test_a_rejected_api_key_says_so_until_the_key_changes(comicvine, monkeypatch
     comicvine.status, comicvine.total = 1, 250
     assert "rejected the API key" in ask()["error"]
     monkeypatch.setattr(runtime.current().config, "COMICVINE_API", "another")
-    assert ask()["sorting"]["read"] == 1
+    assert ask()["sorting"]["read"] == 20
 
 
-@pytest.mark.parametrize("edit", [lambda ids: [1] + ids[1:], lambda ids: [ids[1]] + ids[1:]])
-def test_a_repeated_series_starts_over(comicvine, clock, edit):
-    ask()
+@pytest.mark.parametrize("edit", [lambda ids: [250] + ids[1:], lambda ids: [ids[1]] + ids[1:]])
+def test_a_repeated_series_keeps_the_rows_and_starts_over(comicvine, clock, edit):
+    rows = ask()["results"]
     comicvine.edit = edit
-    assert "Comic Vine's results changed" in ask()["error"]
+    answer = ask()
+    assert "Comic Vine's results changed" in answer["sorting"]["error"]
+    assert answer["results"] == rows
 
     comicvine.edit = lambda ids: ids
     clock[0] += 61
-    assert ask()["sorting"]["read"] == 1
+    assert ask()["sorting"] == {"read": 20, "total": 250}
+    assert comicvine.offsets == [0, 20, 0]
 
 
 def test_a_total_that_changes_starts_over(comicvine, clock):
-    ask()
+    ask(sort="start_year:asc")
     comicvine.total = 251
-    assert "Comic Vine's results changed" in ask()["error"]
+    assert "Comic Vine's results changed" in ask(sort="start_year:asc")["sorting"]["error"]
     clock[0] += 61
-    assert ask()["sorting"] == {"read": 1, "pages": 3, "total": 251}
+    assert ask(sort="start_year:asc")["sorting"] == {"read": 20, "total": 251}
 
 
-def test_too_many_results_cost_one_request(comicvine):
+def test_too_many_results_show_the_first_page_and_cost_one_request(comicvine, clock):
     comicvine.total = 5001
-    assert "Comic Vine has 5001 results" in ask()["error"]
+    assert len(ask()["results"]) == 18
+    for _ in range(2):
+        answer = ask()
+        assert "Comic Vine has 5001 results" in answer["sorting"]["error"]
+        assert len(answer["results"]) == 18
+        clock[0] += 61
     assert comicvine.offsets == [0]
 
 
@@ -238,27 +302,27 @@ def test_two_tabs_share_one_list(comicvine):
     for tab in tabs:
         tab.join()
     assert [answer["pagination"]["total"] for answer in answers] == [225] * 3
-    assert sorted(comicvine.offsets) == [0, 100, 200]
+    assert sorted(comicvine.offsets) == [0, 20, 120, 220]
 
 
 def kept():
     return [" ".join(key[0]) for key in mb._listings]
 
 
-def test_a_fourth_search_waits_while_three_are_being_read(comicvine, clock):
-    names = ["example one", "example two", "example three"]
+def test_searches_being_read_are_never_dropped(comicvine, clock):
+    names = ["example %s" % n for n in ["one", "two", "three", "four", "five"]]
+    for _ in range(3):
+        for name in names:
+            assert "error" not in ask(name=name)["sorting"]
+    assert kept() == names
     for name in names:
-        assert ask(name=name)["sorting"]["read"] == 1
-    assert "3 other searches" in ask(name="example four")["error"]
-    assert len(comicvine.offsets) == 3
+        assert "sorting" not in ask(name=name)
+    assert len(comicvine.offsets) == 5 * 4
 
-    # The three go on where they were, and a finished list makes room.
-    for name in names:
-        assert len(ask_until_whole(name=name)["results"]) == 20
-    assert len(comicvine.offsets) == 9
-    assert ask(name="example one", offset=20)["results"]
-    assert ask(name="example four")["sorting"]["read"] == 1
-    assert kept() == ["example three", "example one", "example four"]
+    # Finished lists make room, the one used longest ago first.
+    ask(name="example one")
+    ask(name="example six")
+    assert kept() == ["example five", "example one", "example six"]
 
 
 def test_a_search_that_was_left_makes_room(comicvine, clock):
@@ -273,7 +337,6 @@ def test_a_search_that_was_left_makes_room(comicvine, clock):
     ask(name="example four")
     ask(name="example five")
     assert kept() == ["example two", "example four", "example five"]
-    assert "error" in ask(name="example six")
 
     # Nor does a list go while its request is running, however long that takes.
     clock[0] += 11
@@ -282,17 +345,18 @@ def test_a_search_that_was_left_makes_room(comicvine, clock):
     assert kept() == ["example two", "example five", "example six"]
 
 
-def test_finished_lists_are_kept_for_thirty_minutes(comicvine, clock):
+def test_finished_lists_are_kept_for_an_hour_from_the_first_read(comicvine, clock):
     names = ["example one", "example two", "example three"]
     for name in names:
         ask_until_whole(name=name)
-    clock[0] += 29 * 60
-    for name in names:
-        assert ask(name=name, sort="count_of_issues:asc", offset=200)["results"]
-    assert len(comicvine.offsets) == 9
+    for _ in range(2):
+        clock[0] += 29 * 60
+        for name in names:
+            assert ask(name=name, sort="count_of_issues:asc", offset=200)["results"]
+    assert len(comicvine.offsets) == 12
 
-    clock[0] += 31 * 60
-    assert ask(name="example one")["sorting"]["read"] == 1
+    clock[0] += 3 * 60
+    assert ask(name="example one")["sorting"]["read"] == 20
     assert kept() == ["example one"]
 
 
@@ -310,10 +374,10 @@ def test_a_search_that_gives_other_rows_has_its_own_list(comicvine, monkeypatch,
     def read(name="example", issue=None, limityear=None):
         return mb.findComic(name, "series", issue, limityear=limityear, limit=20, sort="start_year:asc")["sorting"]
 
-    assert read()["read"] == 1
+    assert read()["read"] == 20
     for setting in [setting for setting in change if setting.isupper()]:
         monkeypatch.setattr(runtime.current().config, setting, change.pop(setting))
-    assert read(**change)["read"] == 1
+    assert read(**change)["read"] == 20
     assert len(mb._listings) == 2
 
 
@@ -322,7 +386,7 @@ def test_a_series_added_meanwhile_shows_as_in_the_library(comicvine, monkeypatch
     assert first["in_library"] is False
     monkeypatch.setattr(mb, "haveit_for_comicvine", lambda comicid, _library: {"comicid": comicid})
     assert ask()["results"][0]["in_library"] is True
-    assert len(comicvine.offsets) == 3
+    assert len(comicvine.offsets) == 4
 
 
 @pytest.mark.parametrize("sort", [None, "name:asc"])
@@ -382,22 +446,25 @@ def test_imprints_are_checked_for_the_rows_shown_only(comicvine, monkeypatch):
     comicvine.total = 90
     unsorted = {row["comicid"]: row for row in ask(sort=None, limit=100)["results"]}
     del checked[:]
-    page = ask(limit=20)["results"]
+    first, page = ask()["results"], ask()["results"]
     assert page == [unsorted[row["comicid"]] for row in page]
-    assert sorted(checked) == sorted(
-        row["name"] for row in page if FakeComicVine.publisher(int(row["comicid"])) == "Marvel"
-    )
+    # Both answers' rows, each of them once.
+    shown = {row["comicid"]: row["name"] for row in first + page}
+    marvel = [name for comicid, name in shown.items() if FakeComicVine.publisher(int(comicid)) == "Marvel"]
+    assert sorted(checked) == sorted(marvel)
     assert len(checked) > 3
 
-    # While the list is read nothing is checked: that could cost a ComicVine request per row.
+    # A check can cost a ComicVine request, so no row is checked twice in any sort.
     del checked[:]
     comicvine.total = 250
-    ask(name="example two")
-    assert ask(name="example two")["sorting"]["read"] == 2
-    assert checked == []
+    ask_until_whole(name="example two")
+    for sort in mb._WHOLE_LIST_SORTS:
+        ask(name="example two", sort=sort)
+    assert len(checked) == len(set(checked)) > 3
 
     monkeypatch.setattr(runtime.current().config, "CV_SKIP_IMPRINT_VALIDATION", True)
-    assert ask(limit=20)["results"][0]["type"] is None
+    del checked[:]
+    assert all(row["type"] is None for row in ask(limit=20)["results"])
     assert checked == []
 
 
@@ -412,5 +479,5 @@ def test_a_page_that_was_fetched_is_not_sent_to_metron(comicvine, monkeypatch):
     monkeypatch.setattr(runtime.current(), "metron_api", object(), raising=False)
     monkeypatch.setattr(metron, "search_series", lambda *args, **kwargs: asked.append(args) or {"results": []})
     comicvine.edit = metron_goes_on
-    assert ask()["sorting"]["read"] == 1
+    assert ask()["sorting"]["read"] == 20
     assert asked == []

@@ -43,6 +43,7 @@ from comicarr.app.manga.rescan import rescan_manga_series
 from comicarr.app.manga.volumes import record_volume
 from comicarr.app.metadata import tagging
 from comicarr.app.search import engine as search
+from tests.fakes.pipeline import comic_archive
 from comicarr.app.search import interactive, rss_feeds
 from comicarr.app.search.evaluation import _VOLUME_THEN_YEAR, EvaluationSession
 
@@ -548,7 +549,7 @@ def test_an_automatic_search_is_snatched_and_imported_as_the_issue(indexer, clie
 
     download = tmp_path / "download"
     download.mkdir()
-    (download / "Example v05 (2004) (Digital).cbz").write_bytes(b"volume five")
+    (download / "Example v05 (2004) (Digital).cbz").write_bytes(comic_archive())
     tagged = _import(download, tmp_path)
 
     issue = _rows(issues)[0]
@@ -599,7 +600,7 @@ def _import(
 def test_a_file_named_like_its_release_is_the_volume(tmp_path, name, how):
     folder = tmp_path / "files"
     folder.mkdir()
-    (folder / (name + ".cbz")).write_bytes(b"volume five")
+    (folder / (name + ".cbz")).write_bytes(comic_archive())
 
     if how == "import":
         assert _import(folder, tmp_path) == ["i5"]
@@ -1373,7 +1374,7 @@ def test_a_copy_that_was_cut_off_is_replaced_by_the_whole_file(tmp_path, renamin
     assert (folder / "Example v05.cbz").read_bytes() == whole
 
 
-def test_an_archive_that_cannot_be_read_is_imported_under_its_own_name(tmp_path, renaming):
+def test_an_archive_that_cannot_be_read_is_not_imported(tmp_path, renaming):
     folder = tmp_path / "manga" / "Example"
     folder.mkdir(parents=True)
     _set(comics, ComicLocation=str(folder))
@@ -1387,8 +1388,8 @@ def test_an_archive_that_cannot_be_read_is_imported_under_its_own_name(tmp_path,
 
     _import(download, tmp_path)
 
-    assert _library_files(tmp_path) == ["Example v05 (2004).cbz", "Example v05.cbz"]
-    assert _rows(issues)[0]["Status"] == "Downloaded"
+    assert _library_files(tmp_path) == ["Example v05.cbz"]
+    assert _rows(issues)[0]["Status"] != "Downloaded"
 
 
 def test_a_download_folder_named_like_the_series_folder_is_renamed(tmp_path, renaming):
