@@ -43,9 +43,9 @@ from comicarr.app.manga.rescan import rescan_manga_series
 from comicarr.app.manga.volumes import record_volume
 from comicarr.app.metadata import tagging
 from comicarr.app.search import engine as search
-from tests.fakes.pipeline import comic_archive
 from comicarr.app.search import interactive, rss_feeds
 from comicarr.app.search.evaluation import _VOLUME_THEN_YEAR, EvaluationSession
+from tests.fakes.pipeline import comic_archive
 
 VOLUME_FIVE = "Example v05 (2004) (Digital) (Group)"
 # Posted before the street date ComicVine records for the volume.
