@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.67.1
+
+### Patch Changes
+
+- b5947b7: GetComics RSS checks now log a single count of indexed posts, including empty feeds. The INFO log no longer lists every release title and link.
+- When a damaged copy of a manga volume arrives and the volume's own file is no longer in the library, the download is now shown in Needs you instead of being closed without a message. A damaged copy of a chapter whose file was left in the old folder when its series was moved no longer ends in Needs you.
+- 229e0ea: With Rename Files on, a downloaded manga volume or chapter is now named "Example v05" or "Example c012", so library apps file it under its series. Until now it kept its release name, such as "VIZ.Media.-.Example.Vol.05.2026.HYBRID.MANGA.eBook-GRP". These keep their names: a number without v or c, a file whose name states a range, a part, or both a volume and a chapter (a tag in brackets such as (v2) does not count), a series whose name has letters a file name cannot hold, a file already in the series folder, and a file whose new name another file already has.
+- 2eb5014: Finished torrents that hold a single comic file are imported again when local torrent post-processing is on. Comicarr copied the file under a name ending in ".copy", which post-processing does not recognise as a comic, so nothing was imported and the download ended in Needs you after three retries. The copy now keeps the file's name inside its own folder next to the original, and the original stays in place for seeding. With the Move file operation the copy folder is removed after the import; with the other file operations it stays, like any other download folder. Torrents that hold a folder are handled as before.
+- Adding a series from the search page no longer takes you away from it, so you can add several in a row. "Add" becomes "Adding…" and then "In library" with an "Open" link, in the list and on the covers. An add keeps its state when the list is sorted again or you leave the page and come back. When an add fails, a message says so and "Add" comes back, also for adds that stopped early on the server and until now were only mentioned in the log.
+- 23263de: Sorting a Comic Vine search by year or number of issues now works, across every page of results. Comic Vine ignores these two sorts, so Comicarr shows the best of the first results at once and reads the rest while you look, which can take a minute or two for a search with thousands of results. The page says how many results the order covers so far. With more than 5,000 results it sorts only the first ones and asks you to narrow the search.
+- 3e2274e: Torrents sent to qBittorrent, Transmission or uTorrent are watched again after Comicarr restarts. Until now a restart stopped Comicarr watching them, so they were not imported and could appear in Needs you as "download finished but was never imported into the library". A torrent that is still in the client, downloading or finished, now goes back to the torrent monitor, as it already did for Deluge and rTorrent. Entries already in Needs you are not changed.
+
 ## 0.67.0
 
 ### Minor Changes
