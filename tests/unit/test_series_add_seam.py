@@ -117,7 +117,7 @@ def test_add_series_provider_failure_is_reported_as_failed(library, monkeypatch)
 
     # #1292: a failed fetch returns instead of raising and keeps the Active
     # placeholder row (so the next add retries it), and records add.failed.
-    assert result == {"status": "incomplete"}
+    assert result == {"status": "incomplete", "reported": True}
     get_comic.assert_called_once_with("999", "comic", series=True)
     row = _row(comics, comics.c.ComicID, "999")
     assert row["ComicName"] == "Fetch failed, try refreshing. (999)"
@@ -276,3 +276,30 @@ def test_queue_series_adds_and_issue_wants_feed_the_mass_add_worker(monkeypatch)
     assert add_list.get_nowait() == watch
     assert issue_watch_list.get_nowait() == "456"
     assert runtime.current().mass_add_pool is running
+
+
+@pytest.mark.parametrize(
+    ("result", "reports"),
+    [
+        ({"status": "complete"}, 0),
+        ({"status": "incomplete"}, 1),
+        (None, 1),
+        ({"status": "incomplete", "reported": True}, 0),
+        ({"status": "duplicate"}, 0),
+    ],
+)
+def test_the_mass_add_worker_reports_an_add_that_stopped_early(monkeypatch, result, reports):
+    emit = MagicMock()
+    monkeypatch.setattr(add_workers, "emit_add_activity", emit)
+    monkeypatch.setattr(add_workers.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(add_workers.comic_add, "add_comic", MagicMock(return_value=result))
+    series_queue = queue.Queue()
+    series_queue.put({"comicid": "123", "comicname": "Example", "seriesyear": "2024"})
+    series_queue.put("exit")
+
+    add_workers.run_mass_add_queue(series_queue, queue.Queue())
+
+    assert emit.call_count == reports
+    if reports:
+        assert emit.call_args.args == ("failed", "123")
+        assert emit.call_args.kwargs["comicname"] == "Example"

@@ -1,4 +1,4 @@
-import { t } from "@lingui/core/macro";
+import { ph, t } from "@lingui/core/macro";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/components/ui/toast";
@@ -18,6 +18,11 @@ import {
   parseActivityEvent,
   type TroubleLatch,
 } from "@/lib/activityLive";
+import {
+  recheckSeriesAdds,
+  settleSeriesAdd,
+  type SeriesAdd,
+} from "@/lib/seriesAdds";
 
 export type { LiveConnectionState };
 
@@ -161,6 +166,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
 
         if (hasConnectedRef.current) {
           invalidateActivitySurfaces();
+          void recheckSeriesAdds();
 
           fetch("/api/auth/check-session")
             .then((r) => r.json())
@@ -206,8 +212,17 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         scheduleActivityInvalidation();
 
         const detail = comicAddedDetail(event);
+        let failed: SeriesAdd | undefined;
         if (detail) {
           window.dispatchEvent(new CustomEvent("comic-added", { detail }));
+          failed = settleSeriesAdd(JSON.parse(detail));
+          if (failed) {
+            addToast({
+              type: "error",
+              title: t`Failed to Add Series`,
+              description: t`Couldn't add ${ph({ label: failed.name })}`,
+            });
+          }
         }
 
         const { latch, toast } = latchOnEvent(
@@ -216,7 +231,8 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
           Date.now(),
         );
         latchRef.current = latch;
-        if (toast) {
+        // One message for one failure.
+        if (toast && !failed) {
           addToast({
             type: "error",
             title: toast.title,

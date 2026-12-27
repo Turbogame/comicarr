@@ -80,8 +80,8 @@ export function collateralKeys(event: TimelineEvent): string[][] {
 }
 
 /**
- * Detail for the `comic-added` window event the search cards await to settle
- * their add button. Only a *completed* series add resolves a card, so
+ * Detail for the `comic-added` window event, also what settles the Search
+ * page's adds. Only a *completed* series add settles one, so
  * in-progress and non-series narration stays silent.
  */
 export function comicAddedDetail(event: TimelineEvent): string | null {

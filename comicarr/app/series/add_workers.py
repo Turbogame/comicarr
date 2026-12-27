@@ -73,7 +73,15 @@ def run_mass_add_queue(seriesQueue, issueWantQueue):
                     add_kwargs["suppress_addall"] = item["suppress_addall"]
                 if item.get("location"):
                     add_kwargs["location"] = item["location"]
-                comic_add.add_comic(item["comicid"], **add_kwargs)
+                result = comic_add.add_comic(item["comicid"], **add_kwargs)
+                if result is None or (result["status"] == "incomplete" and not result.get("reported")):
+                    # The add stopped early and only the log says so.
+                    emit_add_activity(
+                        "failed",
+                        item["comicid"],
+                        comicname=item.get("comicname"),
+                        reason_detail="The add stopped before it was finished. The log has the reason.",
+                    )
                 if item.get("want"):
                     # Riding on the add item keeps the want behind its add with
                     # no second queue for the worker to retire past.

@@ -5,6 +5,11 @@ import type { ReactNode } from "react";
 import { MockEventSource } from "../mocks/eventSource";
 import { ACTIVITY_STATUS_QUERY_KEY } from "@/lib/activityKeys";
 import { ACTIVITY_COALESCE_MS } from "@/lib/activityLive";
+import {
+  acceptSeriesAdd,
+  startSeriesAdd,
+  useSeriesAdd,
+} from "@/lib/seriesAdds";
 import type { TimelineEvent } from "@/components/activity/timeline/types";
 
 const { addToast } = vi.hoisted(() => ({ addToast: vi.fn() }));
@@ -416,5 +421,67 @@ describe("connection health", () => {
     act(() => MockEventSource.latest.open());
     expect(result.current.live).toBe("connected");
     expect(result.current.connectionLost).toBe(false);
+  });
+});
+
+describe("adds from the Search page", () => {
+  const add = (status: string, subject_id: string) =>
+    narrative({ activity: "add", status, subject_type: "series", subject_id });
+  const state = (id: string) =>
+    renderHook(() => useSeriesAdd(id)).result.current?.state;
+
+  it("settles them and names the one that failed", () => {
+    mount();
+    startSeriesAdd("1", "Alpha");
+    startSeriesAdd("2", "Beta");
+    act(() => MockEventSource.latest.open());
+    act(() => MockEventSource.latest.emit("activity", add("succeeded", "1")));
+    act(() => MockEventSource.latest.emit("activity", add("failed", "2")));
+
+    expect([state("1"), state("2")]).toEqual(["added", "failed"]);
+    // Once, not also as "Needs attention".
+    expect(addToast).toHaveBeenCalledExactlyOnceWith({
+      type: "error",
+      title: "Failed to Add Series",
+      description: "Couldn't add Beta",
+    });
+  });
+
+  it("looks up the running ones after a lost connection", async () => {
+    const series: Record<string, object> = {
+      "1": { Status: "Active", ComicName: "Alpha" },
+      "2": { Status: "Loading", ComicName: "Beta" },
+      "3": { Status: "Active", ComicName: "Fetch failed, try refreshing. (3)" },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request | URL | string) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const row = series[url.split("/api/series/")[1]];
+        return Response.json(row ? { comic: [row] } : {}, {
+          status: row ? 200 : 404,
+        });
+      }),
+    );
+    mount();
+    act(() => MockEventSource.latest.open());
+    for (const id of ["1", "2", "3", "4"]) {
+      startSeriesAdd(id, id);
+      acceptSeriesAdd(id, id);
+    }
+    await act(async () => {
+      MockEventSource.latest.open();
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(["1", "2", "3", "4"].map(state)).toEqual([
+      "added",
+      "failed",
+      "failed",
+      "failed",
+    ]);
+    // Its report still counts when it does come.
+    act(() => MockEventSource.latest.emit("activity", add("succeeded", "2")));
+    expect(state("2")).toBe("added");
   });
 });

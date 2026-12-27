@@ -121,14 +121,14 @@ class TestAddComictoDBResolution:
 
             result = comic_add.add_comic("metron-9253")
 
-        assert result == {"status": "incomplete"}
+        assert result["status"] == "incomplete"
         mock_cv.getComic.assert_called_once_with("145678", "comic", series=True)
 
 
 class TestAddComicServiceResolution:
     """The search add endpoint resolves metron- ids before queueing, so the id
     it queues, returns, and later narrates in activity events all agree - the
-    frontend keys its comic-added settle/navigate handshake on that id."""
+    frontend keys its comic-added settle handshake on that id."""
 
     def test_metron_id_resolved_before_queueing_and_returned(self):
         from comicarr.app.search import service
