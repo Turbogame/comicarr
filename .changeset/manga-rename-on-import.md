@@ -2,4 +2,4 @@
 "comicarr": patch
 ---
 
-With Rename Files on, a downloaded manga volume or chapter is now named "Example v05" or "Example c012", so library apps file it under its series. Until now it kept its release name, such as "VIZ.Media.-.Example.Vol.05.2026.HYBRID.MANGA.eBook-GRP". These keep their names: a number without v or c, a file whose name states a range, a part, or both a volume and a chapter (a tag in brackets such as (v2) does not count), a series whose name has letters a file name cannot hold, a file already in the series folder, and a file whose new name another file already has.
+With "Rename downloaded files" on, a downloaded manga volume or chapter is now named like "Example v05" or "Example c012", so library apps can group it under its series. Until now it kept its file name, such as "Example.Vol.05.2026.Digital-GRP". The name is kept if it says more, such as a range, a part, an edition or language Comicarr recognises, or a number without v or c. It is also kept if a different file already has the new name. If its own name is taken too, "(another file)" is added, so no different file is replaced.

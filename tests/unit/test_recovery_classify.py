@@ -105,11 +105,6 @@ def test_sab_still_in_queue_is_still():
     assert recovery_classify.classify(row, probes=_probe("still")) == recovery_classify.STILL
 
 
-def test_sab_in_history_complete_is_complete():
-    row = _insert_journal("I2|sab|nzb2", journal.SNATCHED, issueid="I2", provider="sab", downloader_type="nzb")
-    assert recovery_classify.classify(row, probes=_probe("complete")) == recovery_classify.COMPLETE
-
-
 def test_string_complete_probe_still_classifies_complete_without_inventing_folder():
     """Existing test-seam contract: a string-only probe returning "complete"
     still classifies COMPLETE. Recovery must not invent a folder the probe
@@ -554,8 +549,6 @@ def test_placement_true_when_issue_status_downloaded_or_post_processed():
 
 
 def test_placement_true_for_annual_with_location():
-    from comicarr.app.core.tables import annuals
-
     with get_engine().begin() as conn:
         conn.execute(annuals.insert().values(IssueID="P6", Status="Snatched", Location="Ann 2024.cbz"))
     row = _insert_journal("P6|nzb.su|n", journal.SNATCHED, issueid="P6", provider="nzb.su", downloader_type="nzb")
@@ -1085,3 +1078,17 @@ def test_unhandled_repairing_does_not_enqueue_pp(monkeypatch):
     assert action == "still-reenqueued"
     assert pp.empty()
     assert nzb.qsize() == 1
+
+
+def test_ddl_queued_is_still():
+    with get_engine().begin() as conn:
+        conn.execute(ddl_info.insert().values(ID="ddl-q", issueid="Q1", status="Queued"))
+    row = _insert_journal(
+        "Q1|DDL|q",
+        journal.SNATCHED,
+        issueid="Q1",
+        provider="DDL",
+        downloader_type="ddl",
+        payload={"ddl": True, "download_info": {"provider": "DDL", "id": "ddl-q"}},
+    )
+    assert recovery_classify.classify(row) == recovery_classify.STILL

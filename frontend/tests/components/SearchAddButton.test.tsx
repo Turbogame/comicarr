@@ -1,15 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, renderHook, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { Route, Routes } from "react-router-dom";
 import { server } from "../mocks/server";
 import { createMinimalProviders, render, screen } from "../test-utils";
 import { useBulkDeleteSeries, useDeleteSeries } from "@/hooks/useSeries";
 import SearchAddButton from "@/components/search/SearchAddButton";
 import {
   forgetFailedAdds,
+  forgetSeriesAdds,
+  mayOpenSeries,
+  moveOn,
   recheckSeriesAdds,
   settleSeriesAdd,
+  startSearchVisit,
   startSeriesAdd,
 } from "@/lib/seriesAdds";
 import type { SearchResult } from "@/types";
@@ -20,7 +25,319 @@ const wizard = {
   name: "Wizard",
 } as SearchResult;
 
+const gargoyles = {
+  id: "2045",
+  comicid: "2045",
+  name: "Gargoyles",
+} as SearchResult;
+
+/** The server's report about an add. Returns the add when it has just failed. */
+function report(
+  comicid: string,
+  status: "started" | "success" | "failure" = "success",
+) {
+  let failed: ReturnType<typeof settleSeriesAdd>["failed"];
+  act(() => {
+    ({ failed } = settleSeriesAdd({
+      comicid,
+      comicname: "",
+      status,
+      message: "",
+    }));
+  });
+  return failed;
+}
+
+async function addWizard() {
+  server.use(
+    http.post("/api/search/add", async ({ request }) => {
+      const { id } = (await request.json()) as { id: string };
+      return HttpResponse.json({ success: true, comicid: id });
+    }),
+  );
+  const user = userEvent.setup();
+  render(
+    <Routes>
+      <Route
+        path="/"
+        element={
+          <>
+            <div data-search-result data-testid="own result">
+              <SearchAddButton comic={wizard} contentType="comic" />
+            </div>
+            <div data-search-result data-testid="other result">
+              <SearchAddButton comic={gargoyles} contentType="comic" />
+            </div>
+          </>
+        }
+      />
+      <Route path="/library/:comicId" element={<p>series page</p>} />
+    </Routes>,
+    { useMemoryRouter: true },
+  );
+  await user.click(screen.getByRole("button", { name: "Add Wizard" }));
+  await screen.findByText("Adding comic...");
+  return user;
+}
+
 describe("SearchAddButton", () => {
+  it("opens the series page once it has something to show", async () => {
+    await addWizard();
+    report("5", "started");
+    expect(screen.queryByText("series page")).toBeNull();
+
+    report("18692", "started");
+
+    expect(await screen.findByText("series page")).toBeTruthy();
+    // Its failure is still told: useServerEvents does that for any page.
+    expect(report("18692", "failure")?.name).toBe("Wizard");
+  });
+
+  it.each([
+    ["clicks", () => fireEvent.pointerDown(document.body)],
+    ["types", () => fireEvent.keyDown(document.body, { key: "a" })],
+    ["scrolls", () => fireEvent.wheel(screen.getByTestId("own result"))],
+    ["swipes", () => fireEvent.touchMove(screen.getByTestId("own result"))],
+    [
+      "points at another result",
+      () => fireEvent.pointerMove(screen.getByTestId("other result")),
+    ],
+  ])("stays on the results when the person %s meanwhile", async (_, goOn) => {
+    const user = await addWizard();
+    goOn();
+
+    report("18692", "started");
+    expect(screen.queryByText("series page")).toBeNull();
+
+    report("18692", "success");
+    expect(screen.queryByText("series page")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open Wizard" }).getAttribute("href"),
+    ).toBe("/library/18692");
+
+    // Also after the last one, until the Search page is opened again.
+    await user.click(screen.getByRole("button", { name: "Add Gargoyles" }));
+    await screen.findByRole("button", { name: "Adding Gargoyles" });
+    report("2045", "started");
+    report("2045", "success");
+    expect(screen.queryByText("series page")).toBeNull();
+    expect(screen.getByRole("link", { name: "Open Gargoyles" })).toBeTruthy();
+    act(startSearchVisit);
+    expect(mayOpenSeries()).toBe(true);
+  });
+
+  it("does not take a pointer resting on the added result for moving on", async () => {
+    await addWizard();
+    fireEvent.pointerMove(screen.getByTestId("own result"));
+    report("18692", "started");
+    expect(await screen.findByText("series page")).toBeTruthy();
+  });
+
+  it("opens the page when the add ends without an early start", async () => {
+    await addWizard();
+    report("18692", "success");
+    expect(await screen.findByText("series page")).toBeTruthy();
+  });
+
+  const notFound = () =>
+    server.use(
+      http.get("/api/series/18692", () =>
+        HttpResponse.json({ detail: "Not found" }, { status: 404 }),
+      ),
+    );
+
+  it.each([
+    ["waits", () => {}, true],
+    ["goes on", () => fireEvent.wheel(document.body), false],
+  ])(
+    "after a lost connection, minds whether the person %s",
+    async (_, goOn, opens) => {
+      await addWizard();
+      notFound();
+      await act(() => recheckSeriesAdds(true));
+      goOn();
+      report("18692", "started");
+      expect(!!screen.queryByText("series page")).toBe(opens);
+    },
+  );
+
+  it.each([
+    ["the same one", "Wizard", "18692"],
+    ["another one", "Gargoyles", "2045"],
+  ])(
+    "opens %s when it is added after a lost connection",
+    async (_, name, comicid) => {
+      const user = await addWizard();
+      notFound();
+      await act(() => recheckSeriesAdds(true));
+      await user.click(screen.getByRole("button", { name: `Add ${name}` }));
+      await screen.findByRole("button", { name: `Adding ${name}` });
+      report(comicid, "started");
+      expect(screen.getByText("series page")).toBeTruthy();
+    },
+  );
+
+  it("takes a double click for one", async () => {
+    const user = await addWizard();
+    await user.click(screen.getByRole("button", { name: "Adding Wizard" }));
+    report("18692", "started");
+    expect(screen.getByText("series page")).toBeTruthy();
+  });
+
+  it("opens no page after it told that the add failed", async () => {
+    await addWizard();
+    server.use(
+      http.post(
+        "/api/search/add",
+        () => new HttpResponse(null, { status: 504 }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add Gargoyles" }));
+    expect(await screen.findByText("Failed to Add Comic")).toBeTruthy();
+    // The server had queued it all the same.
+    report("2045", "success");
+    expect(screen.queryByText("series page")).toBeNull();
+  });
+
+  it.each([
+    ["rests where the dialog left it", ["other result", "other result"], true],
+    ["goes on to another result", ["other result", "own result"], false],
+  ])(
+    "after an add from the folder dialog, minds whether the pointer %s",
+    async (_, places, opens) => {
+      const user = await addWizard();
+      report("18692", "failure");
+      await user.click(
+        screen.getByRole("button", { name: "Add Wizard to a chosen folder" }),
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "Add comic" }),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      for (const place of places) {
+        fireEvent.pointerMove(screen.getByTestId(place));
+      }
+      report("18692", "started");
+      expect(!!screen.queryByText("series page")).toBe(opens);
+    },
+  );
+
+  it("counts a key pressed on the running button as going on", async () => {
+    await addWizard();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Adding Wizard" }), {
+      key: "Tab",
+    });
+    report("18692", "started");
+    expect(screen.queryByText("series page")).toBeNull();
+  });
+
+  it.each([
+    ["reported before", () => report("18692", "failure"), 0],
+    [
+      "of a series deleted meanwhile",
+      () => act(() => forgetSeriesAdds(["18692"])),
+      1,
+    ],
+  ])("tells a refusal %s once", async (_, meanwhile, toasts) => {
+    let answer = (_: Response) => {};
+    server.use(
+      http.post(
+        "/api/search/add",
+        () => new Promise<Response>((resolve) => (answer = resolve)),
+      ),
+    );
+    render(<SearchAddButton comic={wizard} contentType="comic" />);
+    fireEvent.click(screen.getByRole("button", { name: "Add Wizard" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    meanwhile();
+    answer(new HttpResponse(null, { status: 504 }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(screen.queryAllByText("Failed to Add Comic")).toHaveLength(toasts);
+    expect(screen.getByRole("button", { name: "Add Wizard" })).toBeTruthy();
+  });
+
+  it.each([
+    ["is refused", 504],
+    ["is accepted", 200],
+  ])("keeps a retry when the earlier request %s late", async (_, status) => {
+    const answers: ((response: Response) => void)[] = [];
+    server.use(
+      http.post(
+        "/api/search/add",
+        () => new Promise<Response>((resolve) => answers.push(resolve)),
+      ),
+    );
+    render(<SearchAddButton comic={wizard} contentType="comic" />);
+    fireEvent.click(screen.getByRole("button", { name: "Add Wizard" }));
+    await waitFor(() => expect(answers).toHaveLength(1));
+    report("18692", "failure");
+    fireEvent.click(screen.getByRole("button", { name: "Add Wizard" }));
+    await waitFor(() => expect(answers).toHaveLength(2));
+
+    answers[0](HttpResponse.json({ comicid: "other" }, { status }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(screen.queryByText("Failed to Add Comic")).toBeNull();
+    expect(screen.queryByText("Adding comic...")).toBeNull();
+    expect(screen.getByRole("button", { name: "Adding Wizard" })).toBeTruthy();
+
+    answers[1](HttpResponse.json({ comicid: "18692" }));
+    await screen.findByText("Adding comic...");
+    report("18692", "success");
+    expect(screen.getByRole("link", { name: "Open Wizard" })).toBeTruthy();
+  });
+
+  it("opens the next one although an earlier add still runs", async () => {
+    startSeriesAdd("2045", "Gargoyles"); // On an earlier visit.
+    server.use(
+      http.post("/api/search/add", () =>
+        HttpResponse.json({ success: true, comicid: "18692" }),
+      ),
+    );
+    render(
+      <Routes>
+        <Route
+          path="/"
+          element={
+            <>
+              <SearchAddButton comic={gargoyles} contentType="comic" />
+              <SearchAddButton comic={wizard} contentType="comic" />
+            </>
+          }
+        />
+        <Route path="/library/:comicId" element={<p>series page</p>} />
+      </Routes>,
+      { useMemoryRouter: true },
+    );
+    fireEvent.pointerMove(document.body);
+    await userEvent.click(screen.getByRole("button", { name: "Add Wizard" }));
+    report("18692", "started");
+    expect(screen.getByText("series page")).toBeTruthy();
+  });
+
+  it("opens no page for an add that failed, or that was not made here", async () => {
+    await addWizard();
+    report("18692", "failure");
+    expect(screen.getByRole("button", { name: "Add Wizard" })).toBeTruthy();
+    act(() => startSeriesAdd("2045", "Gargoyles"));
+    report("2045", "started");
+    report("2045", "success");
+    expect(screen.queryByText("series page")).toBeNull();
+  });
+
+  it("takes a start for a sign that a doubtful add still runs", async () => {
+    await addWizard();
+    notFound();
+    act(moveOn);
+    await act(() => recheckSeriesAdds(true));
+    expect(screen.getByRole("button", { name: "Add Wizard" })).toBeTruthy();
+    report("18692", "started");
+    expect(screen.getByRole("button", { name: "Adding Wizard" })).toBeTruthy();
+    // But an ended add stays ended.
+    report("18692", "success");
+    report("18692", "started");
+    expect(screen.getByRole("link", { name: "Open Wizard" })).toBeTruthy();
+  });
+
   it("adds a comic straight into a chosen folder", async () => {
     let payload: unknown;
     server.use(
@@ -98,14 +415,6 @@ describe("SearchAddButton", () => {
     await waitFor(() => expect(payload).toEqual({ id: "18692" }));
   });
 
-  /** The server's report that an add ended. */
-  const report = (comicid: string, status: "success" | "failure") => {
-    let failed: ReturnType<typeof settleSeriesAdd>;
-    act(() => {
-      failed = settleSeriesAdd({ comicid, comicname: "", status, message: "" });
-    });
-    return failed;
-  };
   const accept = (comicid: string) =>
     server.use(
       http.post("/api/search/add", () =>
@@ -127,6 +436,7 @@ describe("SearchAddButton", () => {
     expect(adding.getAttribute("aria-disabled")).toBe("true");
     await screen.findByText("Adding comic...");
 
+    act(moveOn);
     expect(report("18692", "success")).toBeUndefined();
     expect(openLink()?.getAttribute("href")).toBe("/library/18692");
     expect(document.activeElement).toBe(openLink());
@@ -229,15 +539,24 @@ describe("SearchAddButton", () => {
 
       server.use(
         http.post("/api/series/bulk-delete", () =>
-          HttpResponse.json({ success: true }),
+          HttpResponse.json({
+            success: true,
+            results: [
+              { id: "5", success: false },
+              { id: "18692", success: true },
+            ],
+          }),
         ),
       );
+      act(() => startSeriesAdd("5", "Other"));
       const { result } = renderHook(() => useDelete(), {
         wrapper: createMinimalProviders(),
       });
       await act(() => result.current.mutateAsync(ids as never));
       expect(openLink()).toBeNull();
       expect(screen.getByRole("button", { name: "Add Wizard" })).toBeTruthy();
+      // One the server still adds is not deleted, and still tracked.
+      expect(report("5", "failure")?.name).toBe("Other");
     },
   );
 
@@ -331,7 +650,7 @@ describe("SearchAddButton", () => {
     render(<SearchAddButton comic={wizard} contentType="comic" />);
     await user.click(screen.getByRole("button", { name: "Add Wizard" }));
     await screen.findByText("Adding comic...");
-    await act(() => recheckSeriesAdds());
+    await act(() => recheckSeriesAdds(true));
     expect(openLink()).toBeTruthy();
   });
 
@@ -348,7 +667,7 @@ describe("SearchAddButton", () => {
         return HttpResponse.json({ detail: "Not found" }, { status: 404 });
       }),
     );
-    await act(() => recheckSeriesAdds());
+    await act(() => recheckSeriesAdds(true));
     expect(screen.getByRole("button", { name: "Adding Wizard" })).toBeTruthy();
   });
 
@@ -377,7 +696,7 @@ describe("SearchAddButton", () => {
     const user = userEvent.setup();
     render(<SearchAddButton comic={wizard} contentType="comic" />);
     await user.click(screen.getByRole("button", { name: "Add Wizard" }));
-    await act(() => recheckSeriesAdds());
+    await act(() => recheckSeriesAdds(true));
     await answer();
     await screen.findByText("Adding comic...");
     expect(screen.getByRole("button", { name: "Adding Wizard" })).toBeTruthy();
@@ -397,8 +716,25 @@ describe("SearchAddButton", () => {
     render(<SearchAddButton comic={wizard} contentType="comic" />);
     await user.click(screen.getByRole("button", { name: "Add Wizard" }));
     await screen.findByText("Adding comic...");
-    await act(() => recheckSeriesAdds());
+    await act(() => recheckSeriesAdds(true));
     expect(openLink()).toBeTruthy();
+  });
+
+  it("leaves the keyboard where the user moved it", async () => {
+    accept("18692");
+    const user = userEvent.setup();
+    render(
+      <>
+        <SearchAddButton comic={wizard} contentType="comic" />
+        <input aria-label="Elsewhere" />
+      </>,
+    );
+    await user.click(screen.getByRole("button", { name: "Add Wizard" }));
+    await screen.findByText("Adding comic...");
+    await user.click(screen.getByLabelText("Elsewhere"));
+    act(() => void report("18692", "success"));
+    expect(openLink()).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByLabelText("Elsewhere"));
   });
 
   it("returns to the row after a folder is accepted", async () => {

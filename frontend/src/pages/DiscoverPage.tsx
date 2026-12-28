@@ -75,6 +75,7 @@ export default function DiscoverPage() {
       } catch {
         return;
       }
+      if (detail.status === "started") return;
       const recommendation = pending.get(detail.comicid);
       if (!recommendation) return;
       pending.delete(detail.comicid);
@@ -204,7 +205,6 @@ export default function DiscoverPage() {
               onClick={() =>
                 void (refresh.isError ? handleRefresh() : refetch())
               }
-              disabled={refresh.isPending}
               className="mt-3"
             >
               <Trans>Retry</Trans>

@@ -29,6 +29,7 @@ const REASON_LEXICON = (): Record<string, string> => ({
   issue_not_found: t`the issue isn't in the library`,
   file_not_found: t`the comic file wasn't found`,
   metadata_write_failed: t`the metadata couldn't be written to the file`,
+  rar_named_cbz: t`the file is a RAR archive named .cbz — rename it to .cbr to tag it`,
   metatag_copy_failed: t`the tagged file couldn't be copied to the library`,
   cv_batch_limit: t`tagging this many issues would go over the Comic Vine batch limit`,
   nothing_to_search: t`no wanted issues to search for`,
@@ -59,6 +60,7 @@ const REASON_LEXICON = (): Record<string, string> => ({
   nzb_monitor_item_rejected: t`NZB monitor hit an unexpected error on this download`,
   torrent_monitor_unreachable: t`torrent client was unreachable while the download was still in progress`,
   torrent_autosnatch_script_error: t`the auto-snatch script failed while retrieving a completed torrent`,
+  torrent_copy_failed: t`Comicarr couldn't copy the finished torrent, so it left its files alone`,
   // Download failures Comicarr handles itself, so they never reach Needs you.
   download_gone: t`the downloader no longer has this download`,
   download_failed_researching: t`the download failed, so Comicarr is searching for another copy`,
@@ -81,8 +83,6 @@ function mappedReason(code: string): string | undefined {
 
 /**
  * Lexicon lookup. Unmapped codes return a generic phrase (not the raw token).
- * Pass `includeRaw` via `reasonDetailLine` when the expand/detail line needs
- * the original code.
  */
 export function reasonPhrase(code?: string | null): string | null {
   if (!code) return null;

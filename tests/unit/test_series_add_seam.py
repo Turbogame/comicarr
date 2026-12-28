@@ -33,6 +33,7 @@ from comicarr.app.metadata import service as metadata_service
 from comicarr.app.series import add as series_add
 from comicarr.app.series import add_workers, comic_add
 from comicarr.app.series import service as series_service
+from tests.query_count import count_statements
 
 MD_UUID = "aaaaaaaa-bbbb-cccc-dddd-onepiece01"
 MAL_ID = "13"
@@ -70,6 +71,111 @@ def library(tmp_path, monkeypatch):
 
 def _row(table, column, value):
     return db.select_one(select(table).where(column == value))
+
+
+def _issue_data(count):
+    return [
+        {
+            "ComicID": "123",
+            "ComicName": "Example",
+            "IssueID": str(i),
+            "IssueName": "Updated",
+            "Issue_Number": str(i),
+            "Int_IssueNumber": i * 1000,
+            "IssueDate": "2025-01-01",
+            "ReleaseDate": "2025-01-01",
+            "SeriesStatus": "Active",
+            "DigitalDate": None,
+            "AltIssueNumber": None,
+            "ImageURL": None,
+            "ImageURL_ALT": None,
+        }
+        for i in range(count)
+    ]
+
+
+@pytest.mark.parametrize(
+    "nostatus, expected",
+    [
+        ("True", ["Downloaded", None, "None", None]),
+        ("False", ["Downloaded", "Skipped", "Skipped", "Wanted"]),
+    ],
+)
+def test_storing_issue_metadata_reads_only_statuses_it_will_use(library, nostatus, expected):
+    with library.begin() as conn:
+        conn.execute(
+            issues.insert(),
+            [{"IssueID": str(i), "Status": status} for i, status in enumerate(["Downloaded", None, "None"])],
+        )
+
+    rows = _issue_data(4)
+    # A repeated ID must see the first insert's status, even when this row is paused.
+    rows.append(dict(rows[-1], SeriesStatus="Paused"))
+    with count_statements(library) as sql:
+        series_add.store_issue_rows(rows, nostatus=nostatus)
+
+    stored = db.select_all(select(issues).order_by(issues.c.IssueID))
+    assert [row["Status"] for row in stored] == expected
+    assert all(row["IssueName"] == "Updated" for row in stored)
+    assert bool(stored[-1]["DateAdded"]) == (nostatus == "False")
+    reads = [stmt for stmt in sql.statements if stmt.startswith("SELECT")]
+    assert len(reads) == (1 if nostatus == "False" else 0)
+    assert all("IssueName" not in stmt for stmt in reads)
+
+
+def test_storing_a_long_series_does_not_write_each_issue_on_its_own(library):
+    with count_statements(library) as sql:
+        series_add.store_issue_rows(_issue_data(250), nostatus="False")
+
+    assert len(db.select_all(select(issues.c.IssueID))) == 250
+    assert sql.count == 6  # one read and one write per 100 issues
+
+
+def test_an_issue_marked_wanted_while_its_series_is_stored_stays_wanted(library, monkeypatch):
+    with library.begin() as conn:
+        conn.execute(issues.insert(), [{"IssueID": str(i), "Status": "Skipped"} for i in range(3)])
+    read = db.select_all
+
+    def mark_wanted_after_the_read(stmt):
+        rows = read(stmt)
+        with library.begin() as conn:
+            conn.execute(issues.update().where(issues.c.IssueID == "1").values(Status="Wanted"))
+        return rows
+
+    monkeypatch.setattr(db, "select_all", mark_wanted_after_the_read)
+    series_add.store_issue_rows(_issue_data(3), nostatus="False")
+
+    with library.connect() as conn:
+        stored = conn.execute(select(issues.c.Status, issues.c.IssueName).order_by(issues.c.IssueID)).all()
+    assert stored == [("Skipped", "Updated"), ("Wanted", "Updated"), ("Skipped", "Updated")]
+
+
+def test_an_issue_that_appears_while_a_long_series_is_stored_keeps_its_status(library, monkeypatch):
+    write, writes = db.upsert_many_conn, []
+
+    def appear_after_the_first_group(conn, table_name, pairs):
+        write(conn, table_name, pairs)
+        if not writes:
+            conn.execute(issues.insert(), {"IssueID": "150", "Status": "Wanted"})
+        writes.append(len(pairs))
+
+    monkeypatch.setattr(db, "upsert_many_conn", appear_after_the_first_group)
+    series_add.store_issue_rows(_issue_data(250), nostatus="False")
+
+    assert writes == [100, 100, 50]
+    with library.connect() as conn:
+        kept = conn.execute(select(issues.c.Status, issues.c.IssueName).where(issues.c.IssueID == "150")).one()
+    assert kept == ("Wanted", "Updated")
+
+
+def test_an_issue_with_an_unreadable_date_leaves_the_issues_before_it_stored(library):
+    rows = _issue_data(3)
+    rows[2]["ReleaseDate"] = "junk"
+
+    with pytest.raises(ValueError, match="does not match format"):
+        series_add.store_issue_rows(rows, nostatus="False")
+
+    assert [row["IssueID"] for row in db.select_all(select(issues.c.IssueID))] == ["0", "1"]
 
 
 def test_add_series_metadata_only_stores_paused_series_and_skipped_issues(library, tmp_path, monkeypatch):
@@ -117,7 +223,7 @@ def test_add_series_provider_failure_is_reported_as_failed(library, monkeypatch)
 
     # #1292: a failed fetch returns instead of raising and keeps the Active
     # placeholder row (so the next add retries it), and records add.failed.
-    assert result == {"status": "incomplete", "reported": True}
+    assert result == {"status": "incomplete"}
     get_comic.assert_called_once_with("999", "comic", series=True)
     row = _row(comics, comics.c.ComicID, "999")
     assert row["ComicName"] == "Fetch failed, try refreshing. (999)"
@@ -226,6 +332,52 @@ def test_add_manga_adds_series_from_its_provider(library, tmp_path, monkeypatch,
         assert row[column] == value
 
 
+@pytest.mark.parametrize("comic_id", ["md-" + MD_UUID, "mal-" + MAL_ID])
+@pytest.mark.parametrize("cover", ["success", "retry", "broken"])
+def test_an_announced_manga_opens_before_its_cover_and_chapters(library, tmp_path, monkeypatch, comic_id, cover):
+    import comicarr.app.manga.mangadex as mangadex
+    import comicarr.app.manga.myanimelist as myanimelist
+    from comicarr.app.config import ini as comicarr_config
+
+    details = {"name": "One Piece", "year": 1997, "cover_url": "https://covers.example/1.jpg", "alt_titles": []}
+    order = []
+
+    def step(name):
+        row = _row(comics, comics.c.ComicID, comic_id)
+        order.append((name, row["ComicName"], row["ComicImageURL"]))
+
+    def get_image(*_args, **_kwargs):
+        step("cover")
+        if cover == "broken":
+            raise RuntimeError("disk is full")
+        return {"status": cover, "coversize": 1}
+
+    monkeypatch.setattr(mangadex, "get_manga_details", lambda *a, **k: details)
+    monkeypatch.setattr(myanimelist, "get_manga_details", lambda *a, **k: details)
+    monkeypatch.setattr(mangadex, "find_by_mal_id", lambda *a, **k: None)
+    monkeypatch.setattr(manga_add, "_populate_manga_chapters", lambda *a, **k: step("chapters"))
+    monkeypatch.setattr(manga_add, "emit_add_activity", lambda status, *a, **k: step(status))
+    monkeypatch.setattr(metadata_service, "getImage", get_image)
+    monkeypatch.setattr(series_service, "ComicSort", lambda **k: None)
+    monkeypatch.setattr(comicarr_config, "get_manga_destination", lambda: str(tmp_path / "manga"))
+
+    comic_add.add_comic(comic_id, announce=True)
+
+    url = details["cover_url"]
+    assert order == [
+        ("started", "One Piece", None),
+        ("cover", "One Piece", None),
+        ("chapters", "One Piece", url),
+        ("succeeded", "One Piece", url),
+    ], "a page that knows the cover's address downloads it a second time"
+    cached = "cache/%s.jpg" % comic_id
+    assert _row(comics, comics.c.ComicID, comic_id)["ComicImage"] == (cached if cover == "success" else url)
+
+    order.clear()
+    comic_add.add_comic(comic_id, announce=True)
+    assert [name for name, *_ in order] == ["cover", "chapters", "succeeded"], "a series that has a page already"
+
+
 @pytest.fixture
 def acquisition_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.current(), "data_dir", str(tmp_path))
@@ -279,16 +431,22 @@ def test_queue_series_adds_and_issue_wants_feed_the_mass_add_worker(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    ("result", "reports"),
+    ("result", "row", "reports"),
     [
-        ({"status": "complete"}, 0),
-        ({"status": "incomplete"}, 1),
-        (None, 1),
-        ({"status": "incomplete", "reported": True}, 0),
-        ({"status": "duplicate"}, 0),
+        ({"status": "complete"}, None, 0),
+        ({"status": "incomplete"}, None, 1),
+        (None, None, 1),
+        ({"status": "duplicate"}, None, 0),
+        ({"status": "incomplete", "reported": True}, {"ComicName": "Example", "Status": "Active"}, 0),
+        # The metadata fetch failed, which was reported there.
+        ({"status": "incomplete"}, {"ComicName": "Fetch failed, try refreshing. (123)", "Status": "Active"}, 0),
+        # A retry that stopped later: the name is left over from the first attempt.
+        ({"status": "incomplete"}, {"ComicName": "Fetch failed, try refreshing. (123)", "Status": "Loading"}, 1),
     ],
 )
-def test_the_mass_add_worker_reports_an_add_that_stopped_early(monkeypatch, result, reports):
+def test_the_mass_add_worker_reports_an_add_that_stopped_early(library, monkeypatch, result, row, reports):
+    if row:
+        db.upsert("comics", row, {"ComicID": "123"})
     emit = MagicMock()
     monkeypatch.setattr(add_workers, "emit_add_activity", emit)
     monkeypatch.setattr(add_workers.time, "sleep", lambda seconds: None)
@@ -303,3 +461,26 @@ def test_the_mass_add_worker_reports_an_add_that_stopped_early(monkeypatch, resu
     if reports:
         assert emit.call_args.args == ("failed", "123")
         assert emit.call_args.kwargs["comicname"] == "Example"
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("comic_id", ["md-" + MD_UUID, "mal-" + MAL_ID])
+def test_a_failed_manga_fetch_is_reported_once(library, monkeypatch, comic_id, known):
+    import comicarr.app.manga.mangadex as mangadex
+    import comicarr.app.manga.myanimelist as myanimelist
+
+    if known:
+        db.upsert("comics", {"ComicName": "Example", "Status": "Active"}, {"ComicID": comic_id})
+    emit = MagicMock()
+    monkeypatch.setattr(add_workers, "emit_add_activity", emit)
+    monkeypatch.setattr(manga_add, "emit_add_activity", emit)
+    monkeypatch.setattr(add_workers.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(mangadex, "get_manga_details", lambda *a, **k: None)
+    monkeypatch.setattr(myanimelist, "get_manga_details", lambda *a, **k: None)
+    series_queue = queue.Queue()
+    series_queue.put({"comicid": comic_id, "comicname": "Example", "seriesyear": None})
+    series_queue.put("exit")
+
+    add_workers.run_mass_add_queue(series_queue, queue.Queue())
+
+    emit.assert_called_once()

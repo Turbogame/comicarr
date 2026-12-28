@@ -21,7 +21,6 @@
 import decimal
 import http.client
 import math
-import platform
 import re
 import threading
 import time
@@ -34,8 +33,6 @@ from comicarr.app.metadata import cv
 from comicarr.app.search.service import ignored_publisher_check
 from comicarr.app.series.service import haveit_for_series_id, listLibrary
 from comicarr.app.storyarcs.service import listStoryArcs
-
-mb_lock = threading.Lock()
 
 
 def patch_http_response_read(func):
@@ -50,12 +47,25 @@ def patch_http_response_read(func):
 
 http.client.HTTPResponse.read = patch_http_response_read(http.client.HTTPResponse.read)
 
-if platform.python_version() == "2.7.6":
-    http.client.HTTPConnection._http_vsn = 10
-    http.client.HTTPConnection._http_vsn_str = "HTTP/1.0"
+
+class ComicVineError(Exception):
+    """ComicVine gave no usable answer to a search."""
 
 
-def pullsearch(comicapi, comicquery, offset, search_type, sort=None, limit=None):
+class ComicVineRefused(ComicVineError):
+    """ComicVine refused a search because it got too many requests."""
+
+
+def _is_refused(response):
+    """True for ComicVine's rate limit: HTTP 420 or 429, status 107 in the body, or the page for a banned address."""
+    return (
+        response.status_code in (420, 429)
+        or re.search(rb"<status_code>\s*107\s*</status_code>", response.content) is not None
+        or b"Abnormal Traffic Detected" in response.content
+    )
+
+
+def pullsearch(comicapi, comicquery, offset, search_type, sort=None, limit=None, strict=False):
 
     cnt = 1
     for x in comicquery:
@@ -95,6 +105,9 @@ def pullsearch(comicapi, comicquery, offset, search_type, sort=None, limit=None)
     except Exception as e:
         logger.warn("Error fetching data from ComicVine: %s" % e)
         return
+
+    if strict and _is_refused(r):
+        raise ComicVineRefused("too many requests (HTTP %s)" % r.status_code)
 
     try:
         dom = parseString(r.content)
@@ -136,11 +149,15 @@ def findComic(
     sort=None,
     content_type=None,
     page=None,
+    strict=False,
 ):
     """Search the configured provider for a series, or ComicVine for a story arc.
 
     ``page`` is a ComicVine answer that has already been fetched: its rows are
     returned without the imprint check, and nothing is requested.
+
+    ``strict`` raises ComicVineError when ComicVine gives no usable answer to a
+    search with a ``limit``, which otherwise reads as a search without results.
     """
     search_start_time = time.time()
     search_name = name
@@ -169,27 +186,8 @@ def findComic(
             name, mode=mode, issue=issue, limityear=limityear, limit=limit, offset=offset, sort=sort
         )
 
-    comicResults = None
     comicLibrary = listLibrary()
     comiclist = []
-    arcinfolist = []
-
-    commons = ["and", "the", "&", "-"]
-    for x in commons:
-        cnt = 0
-        for m in re.finditer(x, name.lower()):
-            cnt += 1
-            tehstart = m.start()
-            tehend = m.end()
-            if any([x == "the", x == "and"]):
-                if len(name) == tehend:
-                    tehend = -1
-                if not all([tehstart == 0, name[tehend] == " "]) or not all(
-                    [tehstart != 0, name[tehstart - 1] == " ", name[tehend] == " "]
-                ):
-                    continue
-            else:
-                name = name.replace(x, " ", cnt)
 
     originalname = name
     if "+" in name:
@@ -237,7 +235,11 @@ def findComic(
 
         if page is None:
             logger.info("[PAGINATION] Fetching single page: limit=%d, offset=%d" % (page_limit, page_offset))
-            searched = pullsearch(comicapi, comicquery, page_offset, search_type, sort=sort, limit=page_limit)
+            searched = pullsearch(
+                comicapi, comicquery, page_offset, search_type, sort=sort, limit=page_limit, strict=strict
+            )
+            if strict and (searched is None or _first_text(searched, "status_code") != "1"):
+                raise ComicVineError("no answer" if searched is None else _first_text(searched, "error"))
         else:
             searched = page
         if searched is None:
@@ -327,7 +329,6 @@ def findComic(
 
     for offset, searched in all_pages:
         comicResults = searched.getElementsByTagName(search_type)
-        n = 0
         if not comicResults:
             break
         for result in comicResults:
@@ -485,8 +486,6 @@ def findComic(
                     if tmpYr.isdigit():
                         yearRange.append(tmpYr)
                         tmpyearRange = int(xmlcnt) / 12
-                        if float(tmpyearRange):
-                            tmpyearRange + 1
                         possible_years = int(tmpYr) + tmpyearRange
 
                         for i in range(int(tmpYr), int(possible_years), 1):
@@ -612,9 +611,6 @@ def findComic(
                                 "metadata_source": "comicvine",
                             }
                         )
-                    else:
-                        pass
-            n += 1
 
     search_duration = time.time() - search_start_time
     logger.info(
@@ -730,6 +726,18 @@ def _listing_for(key, newest_first):
 def _first_text(dom, tag):
     nodes = dom.getElementsByTagName(tag)
     return nodes[0].firstChild.wholeText.strip() if nodes and nodes[0].firstChild else ""
+
+
+def series_by_id(comicids):
+    """The rows a ComicVine search gives for up to 100 series, by ComicVine ID.
+
+    Empty when ComicVine does not answer.
+    """
+    dom = cv.pulldetails(None, "volumes", offset=0, comicidlist="|".join(comicids))
+    if dom is None:
+        return {}
+    rows = findComic("", "series", None, limit=_CV_PAGE_SIZE, page=dom)["results"]
+    return {row["comicid"]: row for row in rows}
 
 
 def _read_more(listing, limit, name, mode, issue, limityear, comicapi, comicquery):
@@ -900,8 +908,6 @@ def storyarcinfo(xmlid):
 
     comicLibrary = listStoryArcs()
 
-    arcinfo = {}
-
     if runtime.current().config.COMICVINE_API == "None" or runtime.current().config.COMICVINE_API is None:
         logger.warn(
             "You have not specified your own ComicVine API key - this is a requirement. Get your own @ http://api.comicvine.com."
@@ -934,13 +940,18 @@ def storyarcinfo(xmlid):
     try:
         arcdom = parseString(r.content)
     except ExpatError as e:
-        if "<title>Abnormal Traffic Detected" in r.content:
+        if b"<title>Abnormal Traffic Detected" in r.content:
             logger.error("ComicVine has banned this server's IP address because it exceeded the API rate limit.")
         else:
             logger.warn("While parsing data from ComicVine, got exception: %s for data: %s" % (e, r.content))
         return
     except Exception as e:
         logger.warn("While parsing data from ComicVine, got exception: %s for data: %s" % (e, r.content))
+        return
+
+    error = cv._error_in(arcdom)
+    if error is not None:
+        logger.warn("[COMICVINE] ComicVine answered the story arc request with an error: %s" % error)
         return
 
     try:
@@ -971,13 +982,14 @@ def storyarcinfo(xmlid):
     try:
         firstid = None
         arcyear = None
-        fid = len(arcdom.getElementsByTagName("id"))
+        id_nodes = arcdom.getElementsByTagName("id")
+        fid = len(id_nodes)
         fi = 0
         while fi < fid:
-            if arcdom.getElementsByTagName("id")[fi].parentNode.nodeName == "first_appeared_in_issue":
-                if not arcdom.getElementsByTagName("id")[fi].firstChild.wholeText == xmlid:
+            if id_nodes[fi].parentNode.nodeName == "first_appeared_in_issue":
+                if not id_nodes[fi].firstChild.wholeText == xmlid:
                     logger.fdebug("hit it.")
-                    firstid = arcdom.getElementsByTagName("id")[fi].firstChild.wholeText
+                    firstid = id_nodes[fi].firstChild.wholeText
                     break
             fi += 1
         logger.fdebug("firstid: " + str(firstid))

@@ -15,7 +15,7 @@ Uses SQLAlchemy Core via the existing db module.
 
 import json
 
-from sqlalchemy import and_, case, delete, func, literal, or_, select, update
+from sqlalchemy import Integer, and_, case, delete, func, literal, or_, select, update
 
 from comicarr.app.common import series_kind
 from comicarr.app.core import db
@@ -25,6 +25,7 @@ from comicarr.app.core.tables import annuals as t_annuals
 from comicarr.app.core.tables import comics as t_comics
 from comicarr.app.core.tables import importresults as t_importresults
 from comicarr.app.core.tables import issues as t_issues
+from comicarr.app.core.tables import manga_volumes as t_manga_volumes
 from comicarr.app.core.tables import storyarcs as t_storyarcs
 from comicarr.app.core.tables import upcoming as t_upcoming
 
@@ -111,25 +112,47 @@ def with_library_cover_src(row):
     return item
 
 
-def _wanted_count():
-    """Issues of the row's series the Wanted page lists: ``Status == 'Wanted'``.
+def first_row_per_series(rows):
+    """Keep the first row of each ``ComicID`` from a series-to-annuals join.
+
+    ``GROUP BY ComicID`` cannot do this: PostgreSQL and MySQL refuse to select
+    the other columns, because ``ComicID`` is not the primary key.
+    """
+    first = {}
+    for row in rows:
+        first.setdefault(row["ComicID"], row)
+    return list(first.values())
+
+
+def _comics_with_wanted():
+    """Every series with ``Wanted``, its issues the Wanted page lists.
 
     The dashboard's Most wanted reads this, so its numbers and the Wanted
     page's can never disagree.
     """
-    return (
-        select(func.count())
-        .select_from(t_issues)
-        .where(and_(t_issues.c.ComicID == t_comics.c.ComicID, t_issues.c.Status == "Wanted"))
-        .correlate(t_comics)
-        .scalar_subquery()
-        .label("Wanted")
+    # A correlated count can scan every Wanted issue once per series, even for one
+    # page: SQLite counts before it sorts and applies LIMIT.
+    wanted = (
+        select(t_issues.c.ComicID, func.count().label("Wanted"))
+        .where(t_issues.c.Status == "Wanted")
+        .group_by(t_issues.c.ComicID)
+        .subquery()
+    )
+    return select(*COMICS_COLUMNS, func.coalesce(wanted.c.Wanted, 0).label("Wanted")).select_from(
+        t_comics.outerjoin(wanted, wanted.c.ComicID == t_comics.c.ComicID)
     )
 
 
 def list_comics():
     """List all comics ordered by sort name, each with its Wanted count."""
-    return db.select_all(select(*COMICS_COLUMNS, _wanted_count()).order_by(t_comics.c.ComicSortName))
+    stmt = _comics_with_wanted().order_by(t_comics.c.ComicSortName)
+    return db.select_all_at_once(stmt)
+
+
+def list_comic_names():
+    """List every series as what a name lookup shows, in :func:`list_comics` order."""
+    names = [column for column in COMICS_COLUMNS if column.name in ("ComicID", "ComicName", "Have", "Total")]
+    return db.select_all_at_once(select(*names).order_by(t_comics.c.ComicSortName))
 
 
 def list_comics_paginated(limit, offset=0, name=None, kind=None, status=None):
@@ -141,7 +164,7 @@ def list_comics_paginated(limit, offset=0, name=None, kind=None, status=None):
     one of ``series_kind.CONTENT_KINDS``; ``comic`` includes magazines, as
     :func:`series_kind.comic_sql_clause` does.
     """
-    stmt = select(*COMICS_COLUMNS, _wanted_count()).order_by(t_comics.c.ComicSortName, t_comics.c.ComicID)
+    stmt = _comics_with_wanted().order_by(t_comics.c.ComicSortName, t_comics.c.ComicID)
     if name:
         stmt = stmt.where(
             or_(
@@ -368,7 +391,10 @@ def list_other_series_locations(comic_id):
 
 
 def get_series_holdings(comic_id):
-    """Get every issue and live annual row of a Series that names a file."""
+    """Get every issue, live annual and manga volume row of a Series that names a file.
+
+    A volume's ``IssueID`` is its ``VolumeID``.
+    """
     rows = [
         {"table": "issues", **row}
         for row in db.select_all(
@@ -387,7 +413,22 @@ def get_series_holdings(comic_id):
             )
         )
     )
+    rows.extend(
+        {"table": "manga_volumes", **row}
+        for row in db.select_all(
+            select(t_manga_volumes.c.VolumeID.label("IssueID"), t_manga_volumes.c.Location).where(
+                t_manga_volumes.c.ComicID == comic_id, t_manga_volumes.c.Location.isnot(None)
+            )
+        )
+    )
     return rows
+
+
+def _set_location(conn, table, issue_id, location):
+    if table == "manga_volumes":
+        conn.execute(update(t_manga_volumes).where(t_manga_volumes.c.VolumeID == issue_id).values(Location=location))
+    else:
+        db.upsert_conn(conn, table, {"Location": location}, {"IssueID": issue_id})
 
 
 def relocate_series(comic_id, *, location, override, retained, holding_locations):
@@ -404,11 +445,12 @@ def relocate_series(comic_id, *, location, override, retained, holding_locations
             {"ComicID": comic_id},
         )
         for table, issue_id, holding_location in holding_locations:
-            db.upsert_conn(conn, table, {"Location": holding_location}, {"IssueID": issue_id})
+            _set_location(conn, table, issue_id, holding_location)
 
 
 def set_holding_location(table, issue_id, location):
-    db.upsert(table, {"Location": location}, {"IssueID": issue_id})
+    with db.get_engine().begin() as conn:
+        _set_location(conn, table, issue_id, location)
 
 
 def set_retained_locations(comic_id, retained):
@@ -438,7 +480,7 @@ def resume_comic(comic_id, *, conn=None):
 def get_issues(comic_id):
     """Get all issues for a comic, ordered by issue number descending."""
     stmt = select(*ISSUES_COLUMNS).where(t_issues.c.ComicID == comic_id).order_by(t_issues.c.Int_IssueNumber.desc())
-    return db.select_all(stmt)
+    return db.select_all_at_once(stmt)
 
 
 def get_issue_row(issue_id):
@@ -533,8 +575,6 @@ def resolve_obligation_target(issue_id, entity_type=None, *, conn=None):
         return ("annuals", "annual") if _annuals() else None
     if normalized == "story_arc":
         return ("storyarcs", "story_arc") if _storyarcs() else None
-    if normalized is not None:
-        return None
 
     if _issues(require_comic_id=True):
         return "issues", "issue"
@@ -660,6 +700,36 @@ def set_issue_status(issue_id, status, audit_identity, *, table, conn=None):
     return _update_one(stmt.values(**values), conn=conn)
 
 
+def find_issue_status_targets(issue_ids, entity_type=None):
+    """Resolve many issue ids as ``find_issue_status_target`` does, as ``{id: table}``."""
+    normalized = str(entity_type or "").strip().lower()
+    ids = [str(issue_id) for issue_id in issue_ids]
+    targets = {}
+    if normalized in ("", "annual"):
+        rows = db.select_all(
+            select(t_annuals.c.IssueID).where(
+                t_annuals.c.IssueID.in_(ids),
+                or_(t_annuals.c.Deleted.is_(None), t_annuals.c.Deleted != 1),
+            )
+        )
+        targets.update((row["IssueID"], "annuals") for row in rows)
+    if normalized in ("", "issue"):
+        rows = db.select_all(select(t_issues.c.IssueID).where(t_issues.c.IssueID.in_(ids)))
+        targets.update((row["IssueID"], "issues") for row in rows)
+    return targets
+
+
+def set_issue_statuses(targets, status, audit_identity):
+    """Apply one operator status to ``{id: table}`` in one transaction; return the ids written."""
+    with db.get_engine().begin() as conn:
+        # Sorted, so that two overlapping requests lock rows in the same order.
+        return {
+            issue_id
+            for issue_id, table in sorted(targets.items())
+            if set_issue_status(issue_id, status, audit_identity, table=table, conn=conn)
+        }
+
+
 def mark_issue_failed(issue_id):
     """Mark an issue or annual Failed without ever inserting a row.
 
@@ -732,7 +802,7 @@ def get_wanted_issues(limit=None, offset=None, search=None, comic_id=None):
         )
     if limit is not None:
         return paginated_query(stmt, limit=limit, offset=offset)
-    return db.select_all(stmt)
+    return db.select_all_at_once(stmt)
 
 
 def get_wanted_storyarc_issues():
@@ -803,7 +873,7 @@ def get_latest_search_items_by_entity_ids(entity_ids):
     if not ids:
         return {}
 
-    row_number = func.row_number().over(
+    row_number = func.row_number(type_=Integer).over(
         partition_by=(
             t_acquisition_run_items.c.entity_type,
             t_acquisition_run_items.c.entity_id,
@@ -831,7 +901,7 @@ def get_latest_search_items_by_entity_ids(entity_ids):
         .where(t_acquisition_run_items.c.entity_id.in_(ids))
         .subquery()
     )
-    rows = db.select_all(select(ranked).where(ranked.c.rn == 1))
+    rows = db.select_all_at_once(select(ranked).where(ranked.c.rn == 1))
     latest = {}
     for row in rows:
         latest[str(row["entity_id"])] = {

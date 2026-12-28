@@ -365,13 +365,7 @@ class SABnzbd(object):
                     )
                     and float(queueinfo["mbleft"]) > 0
                 ):
-                    no_findie = False
                     tmp_queue = self.params["queue"]
-                    try:
-                        tmp_queue.pop("nzo_ids")
-                    except Exception:
-                        logger.fdebug("unable to pop nzo_id - possibly already done/finished/does not exist")
-                        no_findie = True
                     tmp_queue["nzo_ids"] = self.params["nzo_id"]
                     queue_resp = requests.get(
                         self.sab_url, params=tmp_queue, verify=runtime.current().config.SAB_VERIFY, timeout=30
@@ -391,8 +385,6 @@ class SABnzbd(object):
                         % (queueinfo["status"], queueinfo["mbleft"], queueinfo["timeleft"])
                     )
                     time.sleep(5)
-                    if no_findie:
-                        break
             except Exception as e:
                 logger.warn("error: %s" % e)
 
@@ -732,11 +724,9 @@ class SABnzbd(object):
         return match_completed_slot(slots + self.list_history_slots(limit=200), names)
 
     def remove_history(self, nzo_id, status):
-        logger.info("[Sabnzbd Completed History Removal] Download is complete - removing item from history..")
-        if (
-            all([status == "Failed", runtime.current().config.SAB_REMOVE_FAILED])
-            or runtime.current().config.SAB_REMOVE_COMPLETED
-        ):
+        config = runtime.current().config
+        if config.SAB_REMOVE_FAILED if status == "Failed" else config.SAB_REMOVE_COMPLETED:
+            logger.info("[Sabnzbd Completed History Removal] Download is complete - removing item from history..")
             hist_params = {
                 "mode": "history",
                 "name": "delete",
@@ -745,7 +735,7 @@ class SABnzbd(object):
                 "apikey": runtime.current().config.SAB_APIKEY,
             }
 
-            if status == "Failed" and runtime.current().config.SAB_REMOVE_FAILED:
+            if status == "Failed":
                 hist_params["del_files"] = 1
 
             try:

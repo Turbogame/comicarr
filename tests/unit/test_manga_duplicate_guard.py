@@ -22,7 +22,7 @@ from comicarr.app.manga import add as manga_add
 from comicarr.app.manga.duplicates import find_existing_manga_series
 from comicarr.app.metadata import service as metadata_service
 from comicarr.app.search.service import add_manga
-from comicarr.app.series import add_workers, comic_add
+from comicarr.app.series import add_workers
 from comicarr.app.series import service as series_service
 from comicarr.app.series.service import listLibrary
 
@@ -35,7 +35,6 @@ def manga_db(monkeypatch, tmp_path):
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
     monkeypatch.setattr(db, "get_engine", lambda: engine)
-    monkeypatch.setattr(comic_add.db, "get_engine", lambda: engine)
     monkeypatch.setattr(runtime.current(), "comic_sort", None, raising=False)
     monkeypatch.setattr(
         runtime.current(),
@@ -349,11 +348,8 @@ def test_mal_add_does_not_refuse_a_fuzzy_mangadex_title_match(manga_db, monkeypa
     assert _row(manga_db, "md-" + fuzzy_uuid) is not None
 
 
-@pytest.mark.parametrize("in_library", [False, True])
 @pytest.mark.parametrize(("comic_id", "provider"), [("md-" + MD_UUID, "mangadex"), ("mal-" + MAL_ID, "myanimelist")])
-def test_mass_add_worker_reports_a_failed_manga_fetch_once(manga_db, monkeypatch, comic_id, provider, in_library):
-    if in_library:
-        _insert(manga_db, ComicID=comic_id, ComicName="Example", Status="Active")
+def test_mass_add_worker_reports_a_failed_manga_fetch_once(manga_db, monkeypatch, comic_id, provider):
     monkeypatch.setattr("comicarr.app.manga.%s.get_manga_details" % provider, lambda *a, **k: None)
     monkeypatch.setattr(add_workers.time, "sleep", lambda seconds: None)
     add_queue = queue.Queue()

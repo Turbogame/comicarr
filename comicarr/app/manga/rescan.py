@@ -17,12 +17,13 @@ import os
 
 from sqlalchemy import select
 
+from comicarr.app.common.filesystem import without_torrent_copies
 from comicarr.app.core import db, logger
 from comicarr.app.core.tables import comics as t_comics
 from comicarr.app.core.tables import issues as t_issues
 from comicarr.app.imports.scanutil import COMIC_EXTENSIONS
 from comicarr.app.manga.acquisition import comicvine_volume_number
-from comicarr.app.manga.parse import parse_in_series_context
+from comicarr.app.manga.parse import folder_context, parse_in_series_context
 
 MANGA_EXTENSIONS = COMIC_EXTENSIONS
 
@@ -32,7 +33,8 @@ def list_manga_files(directory):
     found = []
     if not directory or not os.path.isdir(directory):
         return found
-    for root, _dirs, names in os.walk(directory):
+    for root, dirs, names in os.walk(directory):
+        dirs[:] = without_torrent_copies(dirs)
         for name in names:
             if os.path.splitext(name)[1].lower() in MANGA_EXTENSIONS:
                 found.append(os.path.join(root, name))
@@ -43,18 +45,9 @@ def list_manga_files(directory):
 def parse_folder_files(series, filenames, *, issues=None, series_name=None):
     """Parse sibling files with the series BareNumberMode."""
     name = series_name or (series or {}).get("ComicName")
+    context = folder_context(series, filenames, issues)
     return [
-        (
-            path,
-            parse_in_series_context(
-                os.path.basename(path),
-                series=series,
-                filenames=filenames,
-                series_name=name,
-                issues=issues,
-            ),
-        )
-        for path in filenames
+        (path, parse_in_series_context(os.path.basename(path), series_name=name, context=context)) for path in filenames
     ]
 
 

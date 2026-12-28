@@ -10,9 +10,9 @@
 """Restart-safe stages used by the legacy post-processing facade."""
 
 import datetime
+import filecmp
 import json
 import os
-import pathlib
 import re
 import shlex
 import shutil
@@ -31,8 +31,9 @@ from comicarr.app.common import dates as common_dates
 from comicarr.app.common import disk_space, series_kind
 from comicarr.app.common import numbers as common_numbers
 from comicarr.app.common import strings as common_strings
+from comicarr.app.common.filesystem import is_path_within_allowed_dirs
 from comicarr.app.common.numbers import zero_suppression_prefix
-from comicarr.app.common.placement import OnExisting, Outcome, Purpose
+from comicarr.app.common.placement import OnExisting, Outcome, Purpose, is_same_file, place_under_free_name
 from comicarr.app.common.redaction import redacted_traceback
 from comicarr.app.core import db, logger, runtime
 from comicarr.app.core.tables import annuals, comics, issues, snatched, storyarcs, weekly
@@ -149,7 +150,6 @@ class PostProcessInputStage:
             if context.nzb_name == "Manual Run":
                 self._log.fdebug(f"{context.module} Manual Run Post-Processing enabled.")
             elif context.nzbget_directory not in (None, "None"):
-                self._log.fdebug(f"{context.module} NZB name as passed from NZBGet: {context.nzb_name}")
                 folder = os.path.join(context.nzbget_directory, context.nzb_name)
                 if not self._path_exists(folder) and context.nzbget_category not in (None, "", "None"):
                     categorised = os.path.join(context.nzbget_directory, context.nzbget_category, context.nzb_name)
@@ -374,6 +374,12 @@ class PostProcessCleanupContext:
     ddl_location: str | None
     log_module: str = "[POST-PROCESSING]"
     cache_dir: str | None = None
+    placed_path: str | None = None
+
+    def is_placed_file(self, path):
+        # Tagging may have moved a cache copy over the download. Check the
+        # actual cleanup target after placement, even when the move succeeded.
+        return self.placed_path is not None and os.path.samefile(path, self.placed_path)
 
 
 _TAGGER_CACHE_PREFIXES = ("comicarr_", "mylar_")
@@ -459,7 +465,7 @@ class PostProcessCleanupStage:
             target = os.path.join(tmp_folder, filename)
             if os.path.isfile(target):
                 self._log.fdebug("%s Attempting to remove original file: %s" % (module, target))
-                self._remove_file(module, target)
+                self._remove_file(context, target)
         elif move and del_nzbdir is True and not manual:
             self._remove_folder_or_file(context, tmp_folder, filename, keep_mega=True)
 
@@ -467,7 +473,7 @@ class PostProcessCleanupStage:
         module = context.log_module
         if not os.listdir(tmp_folder):
             self._log.fdebug("%s Tidying up. Deleting original folder location : %s" % (module, tmp_folder))
-            shutil.rmtree(tmp_folder)
+            os.rmdir(tmp_folder)
             self._narrate("Removed temporary directory : %s" % tmp_folder)
             return
         target = os.path.join(tmp_folder, filename) if filename is not None else None
@@ -477,7 +483,7 @@ class PostProcessCleanupStage:
         if not os.path.isfile(target):
             return
         self._log.fdebug("%s Attempting to remove file: %s" % (module, target))
-        if not self._remove_file(module, target):
+        if not self._remove_file(context, target):
             return
         if os.listdir(tmp_folder):
             self._not_empty(module, tmp_folder)
@@ -489,18 +495,21 @@ class PostProcessCleanupStage:
             return
         self._log.fdebug("%s Tidying up. Deleting original folder location : %s" % (module, tmp_folder))
         try:
-            shutil.rmtree(tmp_folder)
+            os.rmdir(tmp_folder)
         except Exception as e:
             self._log.warn("%s [%s] Unable to delete original folder location: %s" % (module, e, tmp_folder))
         else:
             self._log.fdebug("%s Removed original folder location: %s" % (module, tmp_folder))
             self._narrate("Removed temporary directory : %s" % tmp_folder)
 
-    def _remove_file(self, module, target):
+    def _remove_file(self, context, target):
         try:
+            if context.is_placed_file(target):
+                self._log.fdebug("%s Keeping placed file: %s" % (context.log_module, target))
+                return False
             os.remove(target)
         except Exception as e:
-            self._log.warn("%s [%s] Unable to remove file : %s" % (module, e, target))
+            self._log.warn("%s [%s] Unable to remove file : %s" % (context.log_module, e, target))
             return False
         return True
 
@@ -517,21 +526,17 @@ class PostProcessCleanupStage:
         odir = _tagger_cache_folder(context.cache_dir, odir)
         if odir is None or not os.path.isdir(odir):
             return
-        for name in os.listdir(odir):
-            try:
-                os.remove(os.path.join(odir, name))
-            except OSError:
-                pass
-        if not os.listdir(odir):
-            self._log.fdebug("%s Tidying up. Deleting temporary cache directory : %s" % (context.log_module, odir))
-            shutil.rmtree(odir)
-            self._narrate("Removed temporary directory : %s" % odir)
-        else:
-            self._narrate("Failed to remove temporary directory: %s" % odir)
-            self._log.error(
-                "%s %s not empty. Skipping removal of temporary cache directory - this will either be caught in "
-                "further post-processing or have to be manually deleted." % (context.log_module, odir)
-            )
+        targets = [os.path.join(odir, name) for name in os.listdir(odir)]
+        if any(context.is_placed_file(path) for path in targets):
+            return
+        for path in targets:
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
+        if os.listdir(odir):
+            self._not_empty(context.log_module, odir)
+            return
+        os.rmdir(odir)
+        self._narrate("Removed temporary directory : %s" % odir)
 
 
 @dataclass(frozen=True)
@@ -564,14 +569,17 @@ class PostProcessNotifyStage:
 
     Sends only when ``completed`` is true: the caller passes whether its own
     call wrote ``post_processed``, so a re-run after a restart, which finds the
-    release already completed, sends nothing. ``extract_cover`` is the legacy
-    cover reader, passed in by the facade.
+    release already completed, sends nothing. ``read_cover`` reads the cover
+    page of a file and returns the function that makes the picture from it.
+
+    The caller holds the post-processing lock, so the messages go out on the
+    notification thread. What they need from the file is read before that.
     """
 
-    def __init__(self, *, extract_cover, notifiers=None, config=None, log=logger):
+    def __init__(self, *, read_cover, notifiers=None, config=None, log=logger):
         if notifiers is None:
             from comicarr.app.notifications import service as notifiers
-        self._extract_cover = extract_cover
+        self._read_cover = read_cover
         self._notifiers = notifiers
         self._config = config
         self._log = log
@@ -583,12 +591,18 @@ class PostProcessNotifyStage:
         config = self._config
         if config is None:
             config = runtime.current().config
+        cover = self._cover(item, config)
+        if self._notifiers.crowded():
+            # Do not pile up full-size pages in memory: make the small picture now.
+            cover = self._picture(cover)
+        self._notifiers.send_later(self._deliver, item, config, cover)
+        return True
+
+    def _deliver(self, item, config, cover):
         try:
-            self._send(item, config, self._cover(item, config))
+            self._send(item, config, self._picture(cover))
         except Exception as e:
             self._log.warn("[NOTIFICATION] Unable to send notification: %s" % e)
-            return False
-        return True
 
     def _cover(self, item, config):
         wants_image = (
@@ -601,7 +615,16 @@ class PostProcessNotifyStage:
         if not wants_image:
             return None
         try:
-            return self._extract_cover(item.placed_path, single=True, imquality="notif")["ComicImage"]
+            return self._read_cover(item.placed_path)
+        except Exception:
+            self._log.info("[WARNING] Could not extract image from download in order to send notification")
+            return None
+
+    def _picture(self, cover):
+        if not callable(cover):
+            return cover
+        try:
+            return cover()
         except Exception:
             self._log.info("[WARNING] Could not extract image from download in order to send notification")
             return None
@@ -681,7 +704,7 @@ class PostProcessItemDeps:
     weekly_check: Callable
     totals: Callable
     foundsearch: Callable
-    extract_cover: Callable
+    read_cover: Callable
     manga_destination: Callable
     settle: Callable = lambda _path: None
     refresh_series: Callable = lambda _comic_ids: None
@@ -732,6 +755,9 @@ class PostProcessRun:
     log: str = ""
     failed_files: int = 0
     messages: list = field(default_factory=list)
+    unread: frozenset = frozenset()
+    # The grabbed issue, while this run still has to import it along with others.
+    closes_with: str | None = None
 
     def narrate(self, message):
         self.log += message + "\n"
@@ -748,9 +774,15 @@ class PostProcessRun:
         return PostProcessItemResult(ABORTED, False)
 
     def journal(self, stage, *, issue_id=None, issue_arc_id=None, payload=None):
+        if issue_arc_id is None and self.leaves_row_open(issue_id):
+            return PostProcessTransitionResult(self.context.canonical_release_key, stage, False)
         return _JOURNAL.transition(self.context, stage, issue_id=issue_id, issue_arc_id=issue_arc_id, payload=payload)
 
-    def tidy(self, odir=None, del_nzbdir=False, sub_path=None, cacheonly=False, filename=None):
+    def leaves_row_open(self, issue_id):
+        """The journal row stands for the grabbed issue, so another one of the download must not move or close it."""
+        return self.closes_with is not None and str(issue_id) != self.closes_with
+
+    def tidy(self, odir=None, del_nzbdir=False, sub_path=None, cacheonly=False, filename=None, *, placed_path=None):
 
         config = runtime.current().config
         PostProcessCleanupStage(narrate=self.narrate).tidy(
@@ -763,6 +795,7 @@ class PostProcessRun:
                 ddl_location=getattr(config, "DDL_LOCATION", None),
                 log_module=self.module,
                 cache_dir=getattr(config, "CACHE_DIR", None),
+                placed_path=placed_path,
             ),
             odir,
             del_nzbdir=del_nzbdir,
@@ -829,7 +862,6 @@ def run_script(kind, run, nzb_name, nzb_folder, filename, path, seriesmetadata):
     logger.fdebug("cmd to be executed: %s" % (script_cmd,))
     run.narrate("cmd to be executed: %s" % (script_cmd,))
 
-    logger.fdebug("Executing command %s" % (script_cmd,))
     logger.fdebug("Absolute path to script: %s" % (script_cmd[0],))
     try:
         p = subprocess.Popen(
@@ -846,7 +878,7 @@ def run_script(kind, run, nzb_name, nzb_folder, filename, path, seriesmetadata):
 def _notify(run, deps, completion, *, series, issue_year, issue_number, placed_path, issue_id):
     # No completion attempt on this path means legacy behaviour: notify.
     completed = True if completion is None else bool(completion.recorded)
-    PostProcessNotifyStage(extract_cover=deps.extract_cover).notify(
+    PostProcessNotifyStage(read_cover=deps.read_cover).notify(
         PostProcessNotification(
             series=series,
             issue_year=issue_year,
@@ -892,12 +924,13 @@ def _split_issue_suffix(issuenum):
     lowered = issuenum.lower()
     for marker, suffix in _ISSUE_SUFFIXES:
         if marker in lowered and issuenum[:1].isdigit():
-            if marker == "now" and "!" in issuenum:
-                issuenum = re.sub(r"\!", "", issuenum)
             return re.sub("[^0-9]", "", issuenum), suffix
-    for symbol, value in (("\xbd", "0.5"), ("\xbc", "0.25"), ("\xbe", "0.75"), ("∞", "infinity")):
+    if "∞" in issuenum:
+        return "infinity", "None"
+    for symbol, fraction in (("\xbd", ".5"), ("\xbc", ".25"), ("\xbe", ".75")):
         if symbol in issuenum:
-            return value, "None"
+            whole = re.match(r"\d+", issuenum.strip())
+            return (whole.group() if whole else "0") + fraction, "None"
     issue_except = "None"
     exceptionmatch = [x for x in common_numbers.ISSUE_EXCEPTIONS if x.lower() in issuenum.lower()]
     if exceptionmatch:
@@ -986,9 +1019,6 @@ def _pretty_issue_number(run, issuenum, issue_except):
             "%s Zero level supplement set to %s. Issue will be set as : %s"
             % (module, runtime.current().config.ZERO_LEVEL_N, prettycomiss)
         )
-    elif len(str(issueno)) == 0:
-        prettycomiss = str(issueno)
-        logger.fdebug("issue length error - cannot determine length. Defaulting to None: %s " % prettycomiss)
     return prettycomiss, issueno
 
 
@@ -1201,6 +1231,21 @@ def _copy_to_arcs(run, deps, ml, claims, dst):
     return None
 
 
+def _holds_another_issue(comic_id, issue_id, folder, path):
+    """True when ``path`` is there already as the recorded file of another issue of the series."""
+    if not os.path.lexists(path):
+        return False
+    held = [
+        row
+        for table in (issues, annuals)
+        for row in db.select_all(
+            select(table.c.IssueID, table.c.Location).where(table.c.ComicID == comic_id, table.c.Location.is_not(None))
+        )
+    ]
+    here = [row for row in held if is_same_file(os.path.join(folder, row["Location"]), path)]
+    return bool(here) and all(str(row["IssueID"]) != str(issue_id) for row in here)
+
+
 def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps: PostProcessItemDeps):
     """Post-process one file matched to a library issue or annual.
 
@@ -1361,9 +1406,6 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
                 _path, ext = os.path.splitext(ofilename)
             else:
                 odir = run.nzb_folder
-        elif odir is None:
-            logger.fdebug("%s No root folder set." % module)
-            odir = run.nzb_folder
 
         if ofilename is None:
             run.narrate("Unable to locate a valid cbr/cbz file. Aborting post-processing for this filename.")
@@ -1375,7 +1417,7 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         logger.fdebug("%s odir: %s" % (module, odir))
         logger.fdebug("%s ofilename: %s" % (module, ofilename))
 
-    pcheck = "fail"
+    tag_folder = None
 
     if ml is None:
         subpath = odir
@@ -1400,7 +1442,6 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
     if any([config.ENABLE_META, config.CBR2CBZ_ONLY]):
         run.narrate("Metatagging enabled - proceeding...")
         logger.fdebug("%s Metatagging enabled - proceeding..." % module)
-        pcheck = "pass"
         vol_label = seriesyear if config.CMTAG_START_YEAR_AS_VOLUME else comversion
 
         pre_cmtag_info = ai_metatag.before_tagging(os.path.join(odir, ofilename) if ml is None else ml["ComicLocation"])
@@ -1488,8 +1529,8 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
             run.failed_files += 1
             return run.finish("stop")
         else:
-            odir = os.path.split(pcheck)[0]
-            ofilename = os.path.split(pcheck)[1]
+            odir, ofilename = os.path.split(pcheck)
+            tag_folder = odir
             ext = os.path.splitext(ofilename)[1]
             run.narrate("Sucessfully wrote metadata to .cbz - Continuing..")
             logger.info("%s Sucessfully wrote metadata to .cbz (%s) - Continuing.." % (module, ofilename))
@@ -1510,13 +1551,9 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
     }
 
     if ml:
-        if pcheck == "fail":
+        if tag_folder is None:
             odir, ofilename = os.path.split(ml["ComicLocation"])
             orig_filename = ofilename
-        elif pcheck:
-            pass
-        else:
-            odir, orig_filename = os.path.split(ml["ComicLocation"])
         logger.fdebug("%s ofilename: %s" % (module, ofilename))
         if any([ofilename == odir, ofilename == odir[:-1], ofilename == ""]):
             run.narrate(
@@ -1575,6 +1612,20 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         dst = os.path.join(comlocation, (nfilename + ext).lower())
     else:
         dst = os.path.join(comlocation, (nfilename + ext.lower()))
+    if _holds_another_issue(comicid, issueid, comlocation, dst):
+        nfilename = "%s #%s" % (nfilename, str(prettycomiss).replace("/", "-"))
+        taken, dst = dst, os.path.join(comlocation, nfilename + ext.lower())
+        if config.LOWERCASE_FILENAMES:
+            dst = os.path.join(comlocation, (nfilename + ext).lower())
+        logger.warn(
+            "%s %s is the file of another issue, so this one is saved as %s. Add $Issue to the File Format to tell them apart."
+            % (module, taken, os.path.basename(dst))
+        )
+        if _holds_another_issue(comicid, issueid, comlocation, dst):
+            logger.error("%s %s is the file of another issue too. Aborting." % (module, dst))
+            run.narrate("Another issue already uses this file name. Post-Processing ABORTED.")
+            run.failed_files += 1
+            return run.finish("stop")
     run.narrate("Source: %s" % src)
     run.narrate("Destination: %s" % dst)
     logger.fdebug("%s Source: %s" % (module, src))
@@ -1592,8 +1643,8 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         try:
             run.narrate("[%s] %s - to - %s" % (config.FILE_OPTS, src, dst))
             if disk_space.get_free_space(comlocation) is False:
-                if all([pcheck is not None, pcheck != "fail"]):
-                    run.tidy(odir, True, cacheonly=True)
+                if tag_folder:
+                    run.tidy(tag_folder, True, cacheonly=True)
                 raise OSError
             deps.place(src, dst, Purpose.SERIES, on_existing=OnExisting.UNGUARDED)
         except Exception as e:
@@ -1606,7 +1657,7 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         run.journal(journal.MOVED, issue_id=issueid)
 
         if any([config.FILE_OPTS == "move", config.FILE_OPTS == "copy"]):
-            run.tidy(odir, True, filename=os.path.basename(orig_filename))
+            run.tidy(tag_folder, True, filename=os.path.basename(orig_filename), placed_path=dst)
     else:
         downtype = "PP"
         _log_rename(
@@ -1621,8 +1672,8 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         logger.fdebug("%s[%s] %s ... to ... %s" % (module, config.FILE_OPTS, src, dst))
         try:
             if disk_space.get_free_space(comlocation) is False:
-                if all([pcheck != "fail", pcheck is not None]):
-                    run.tidy(odir, True, cacheonly=True)
+                if tag_folder:
+                    run.tidy(tag_folder, True, cacheonly=True)
                 raise OSError
             deps.place(src, dst, Purpose.SERIES, on_existing=OnExisting.UNGUARDED)
         except Exception as e:
@@ -1635,7 +1686,7 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         run.journal(journal.MOVED, issue_id=issueid)
 
         if any([config.FILE_OPTS == "move", config.FILE_OPTS == "copy"]):
-            run.tidy(odir, True, subpath, filename=os.path.basename(orig_filename))
+            run.tidy(tag_folder, True, subpath, filename=os.path.basename(orig_filename), placed_path=dst)
 
     _enforce_permissions(module, config, deps, dst)
 
@@ -1663,11 +1714,11 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
         )
     )
 
-    completion = complete(run.context, issue_id=issueid, anchor_ids=(issueid,), database=db)
+    completion = complete(
+        run.context, issue_id=issueid, anchor_ids=(issueid,), database=db, close=not run.leaves_row_open(issueid)
+    )
 
     dispiss = "#%s" % issuenumOG
-    if annchk != "no" and any(word in issuenzb["ReleaseComicName"].lower() for word in ("annual", "special")):
-        series = issuenzb["ReleaseComicName"]
     logger.fdebug("[%s][annchk:%s] issue to update: %s" % (series, annchk, dispiss))
 
     if arc_claims:
@@ -1707,8 +1758,6 @@ def process_comic_issue(match: PostProcessComicMatch, run: PostProcessRun, deps:
 
     logger.info("%s Post-Processing completed for: %s %s" % (module, series, dispiss))
     run.narrate("Post Processing SUCCESSFUL! ")
-
-    run.journal(journal.POST_PROCESSED, issue_id=issueid)
 
     run.finish("stop", COMPLETED, issueid=issueid, comicid=comicid)
     return PostProcessItemResult(COMPLETED, True, issue_id=issueid, placed_path=dst)
@@ -1789,7 +1838,7 @@ def match_manga_issue(comic_id, parsed):
                     select(issues).where(and_(issues.c.ComicID == comic_id, issues.c.Issue_Number == str(ch_num)))
                 )
 
-    if matching is None and parsed.get("volume_number") is not None:
+    elif parsed.get("volume_number") is not None:
         vol_str = str(parsed["volume_number"])
         matching = db.select_one(
             select(issues).where(and_(issues.c.ComicID == comic_id, issues.c.VolumeNumber == vol_str))
@@ -1921,7 +1970,7 @@ def _manga_target_in_library(series, issue_id):
     )
 
 
-def tidy_manga_folder(run, nzb_dir):
+def tidy_manga_folder(run):
     """Remove a download folder that ``move`` has emptied.
 
     The ``move`` / ``Manual Run`` guards keep manga from asking cleanup to
@@ -1933,7 +1982,8 @@ def tidy_manga_folder(run, nzb_dir):
 
     if getattr(runtime.current().config, "FILE_OPTS", None) != "move" or run.nzb_name == "Manual Run":
         return
-    run.tidy(nzb_dir, True)
+    # The download folder is never a tagging cache, even if its name matches.
+    run.tidy(del_nzbdir=True)
 
 
 # A file name that says what it is: a volume, a chapter, an issue or a sample.
@@ -1984,32 +2034,71 @@ def _grabbed_volume(run, series, series_issues, filename):
     return volume
 
 
-_MARKER = r"(?:v(?:ol(?:ume)?s?)?|c(?:h(?:apter)?s?)?|p(?:ar)?t)[\W_]*\d+(?:\.\d+)?"
-_STATES_NUMBER = re.compile(r"(?<![a-z0-9])%s(?![a-z0-9])" % _MARKER, re.IGNORECASE)
-_STATES_RANGE = re.compile(r"(?<![a-z0-9])%s\s*-\s*(?!(?:19|20)\d\d(?!\d))\d+(?![a-z0-9])" % _MARKER, re.IGNORECASE)
-# A single number in brackets is a tag: "(c2c)", "(v2)", "(Team-V8)". "(part 1)" is not.
-_TAG = re.compile(r"[(\[](?![^()\[\]]*\bp(?:ar)?t(?![a-z]))[^()\[\]]*[)\]]", re.IGNORECASE)
+# What release names add to a number without saying more about the book.
+_RELEASE_TAG = (
+    r"(?:19|20)\d\d|digital|manga|hybrid|retail|e-?books?|comics?|scans?|web(?:rip)?|hq|hd|c2c|english|fixed|f"
+)
+# The group: one word of two letters or more, since "(a)" and "(b)" are halves.
+_ONE_WORD = r"[^\W_](?:-?[^\W_])+"
+# After the number: a title, tags and the group, in that order: " - The Name (2004) (Digital) (Group)".
+_AFTER_NUMBER = re.compile(
+    r"(?:\s*[-\u2013\u2014]\s+(?P<title>[^()\[\]]*?))?"
+    r"(?:(?:[\W_]*(?:%s)(?![^\W_]))+(?:[\W_]*(?P<group>%s))?|\s*\[(?P<only_group>%s)\])?[\W_]*"
+    % (_RELEASE_TAG, _ONE_WORD, _ONE_WORD),
+    re.IGNORECASE,
+)
+# What a title or group may not contain: a number that is no year, or a word for a part or another edition.
+_SAYS_MORE = re.compile(
+    r"(?<![^\W_])(?:(?!(?:19|20)\d\d(?!\d))[^\W\d_]*\d+|\d+[\W_]*in[\W_]*\d+"
+    r"|omnibus|colossal|deluxe|collect(?:ors?|ion|ed)|editions?|special|limited|box ?set|artbook|guide(?:book)?"
+    r"|colou?r(?:ed)?|uncensored|censored|unofficial|fan-?made|raws?"
+    r"|gaiden|season|part|half|side|volumes?|vol|chapters?|books?|extras?|bonus|omake|preview|sample|incomplete"
+    r"|french|german|spanish|italian|portuguese|japanese|chinese|korean|russian|arabic|polish)(?![^\W_])",
+    re.IGNORECASE,
+)
 
 
-def _new_name_would_hide(filename, series_name):
-    """Whether the name states a range, a part, or a volume and a chapter: "v05-06", "c012 (part 1)", "v02 c012".
+def _says_only(stem, series, *, volume=None, chapter=None):
+    """Whether a release name states this one volume or chapter of the series and nothing else but tags.
 
-    Or the series name has letters a file name cannot hold.
+    The number has to be marked ("v05", "Chapter 12") and follow the series
+    name directly; only the series' publisher or a "[Group]" may stand before
+    it. "Example Omnibus v05", "Example v05-06" and "Example c012 (v02)" say more.
     """
-    from comicarr.app.manga.manga_parser import outside_series_name
+    from comicarr.app.manga.manga_parser import series_name_pattern
+    from comicarr.app.search.evaluation import without_publisher
 
-    safe_name = common_strings.filesafe(series_name)
-    if sum(map(str.isalnum, safe_name)) != sum(map(str.isalnum, series_name)):
-        return True
-    stated = outside_series_name(os.path.splitext(filename)[0], series_name)
-    return _STATES_RANGE.search(stated) is not None or len(_STATES_NUMBER.findall(_TAG.sub(" ", stated))) > 1
+    # Dots and underscores are spaces, except in "c005.5".
+    text = re.sub(r"_|\.(?!(?<=\d\.)\d{1,3}(?!\d))", " ", stem).strip()
+    marker = r"c(?:h(?:apter)?)?" if volume is None else r"v(?:ol(?:ume)?)?"
+    names = [series_name_pattern(name) for name in (series["ComicName"], common_strings.filesafe(series["ComicName"]))]
+    stated = re.compile(
+        r"(?:(?:\[(?P<by>[^\[\]]*)\]\s*)?(?:%s)[\W_]*)?%s[\W_]*(?P<number>\d+(?:\.\d+)?)(?![^\W_])(?P<rest>.*)"
+        % ("|".join(name for name in names if name) or r"(?!)", marker),
+        re.IGNORECASE,
+    )
+    match = next(filter(None, map(stated.fullmatch, without_publisher(text, series.get("ComicPublisher")))), None)
+    if match is None:
+        return False
+    number, rest = match["number"], match["rest"]
+    if volume is None:
+        same = float(number) == chapter
+    else:
+        same = normalize_volume_number(number) == volume
+        if len(number) > 1:
+            # "v05 (v2)" is a corrected release of volume 5.
+            rest = re.sub(r"[(\[]v[2-4][)\]]", " ", rest, count=1, flags=re.IGNORECASE)
+    after = _AFTER_NUMBER.fullmatch(rest)
+    if not same or after is None:
+        return False
+    return not any(_SAYS_MORE.search(text or "") for text in (match["by"], *after.groups()))
 
 
 def _manga_library_name(series, series_issues, filename, *, volume=None, chapter=None):
     """``<Series> v05`` or ``<Series> c012`` for a matched manga file.
 
-    ``filename`` comes back unchanged when a folder rescan would not read the
-    new name as the same volume or chapter.
+    ``filename`` comes back unchanged when the new name would be hidden, lack
+    letters of the series name, or not be read as the same number by a rescan.
     """
     from comicarr.app.manga.parse import parse_in_series_context
 
@@ -2018,58 +2107,62 @@ def _manga_library_name(series, series_issues, filename, *, volume=None, chapter
     else:
         whole, _, part = ("%g" % chapter).partition(".")
         token = "c%s%s" % (whole.zfill(3), "." + part if part else "")
-    name = "%s %s%s" % (common_strings.filesafe(series["ComicName"]), token, os.path.splitext(filename)[1])
+    series_name = series["ComicName"]
+    safe_name = common_strings.filesafe(series_name)
+    if safe_name.startswith(".") or sum(map(str.isalnum, safe_name)) != sum(map(str.isalnum, series_name)):
+        return filename
+    name = "%s %s%s" % (safe_name, token, os.path.splitext(filename)[1])
     if getattr(runtime.current().config, "LOWERCASE_FILENAMES", False) is True:
         name = name.lower()
-    read = parse_in_series_context(
-        name, series=series, filenames=[name], series_name=series["ComicName"], issues=series_issues
-    )
-    same = read is not None and (
-        read["chapter_number"] == chapter
-        if volume is None
-        else read["chapter_number"] is None and normalize_volume_number(read["volume_number"]) == volume
-    )
-    return name if same else filename
+    read = parse_in_series_context(name, series=series, filenames=[name], series_name=series_name, issues=series_issues)
+    if read is None or read["chapter_number"] != chapter or normalize_volume_number(read["volume_number"]) != volume:
+        return filename
+    return name
 
 
-def _holds_something_else(path, source):
-    """Whether ``path`` exists and is not the same book as ``source``.
+_NUMBER = re.compile(
+    r"[\s._-]+(?:(?:v|vol|volume|c|ch|chapter)[\s._-]*\d+(?:\.\d+)?(?![^\W_])|\d+(?:\.\d+)?$)", re.IGNORECASE
+)
+_LONGEST_NAME = 255  # bytes, on every common file system
 
-    A CBZ imported again may differ in its tags only. A copy that was cut off
-    is the start of ``source``. Other files must be identical.
+
+def _another_name(filename, number):
+    """``filename`` with "(another file)" added.
+
+    What makes it too long is cut from the text in front of the first volume or
+    chapter number, or from the end if that text is shorter than the cut.
     """
+    stem, ext = os.path.splitext(filename)
+    end = " (another file%s)%s" % (" %d" % number if number > 1 else "", ext)
+    room = _LONGEST_NAME - len(os.fsencode(end))
+    given = _NUMBER.search(stem)
+    front, rest = (stem[: given.start()], stem[given.start() :]) if given else (stem, "")
+    if len(os.fsencode(stem)) - room >= len(os.fsencode(front)):
+        front, rest = stem, ""
+    kept = os.fsencode(front)[: room - len(os.fsencode(rest))]
+    return kept.decode("utf-8", "ignore") + rest + end
 
-    def pages(name):
-        with zipfile.ZipFile(name) as archive:
-            return sorted((i.CRC, i.file_size) for i in archive.infolist() if not i.filename.endswith("ComicInfo.xml"))
 
-    if not os.path.lexists(path):
-        return False
+def _same_book(left, right):
+    """Whether ``right`` holds the same pages as ``left`` and none is damaged, or is identical if no pages can be read."""
+
+    def pages(archive):
+        return sorted(
+            (i.filename, i.CRC, i.file_size)
+            for i in archive.infolist()
+            if not i.is_dir() and os.path.basename(i.filename).lower() != "comicinfo.xml"
+        )
+
     try:
-        if _is_start_of(path, source):
-            return False
-        return pages(path) != pages(source)
-    except Exception:  # zipfile raises many kinds for an archive it cannot read
-        return True
-
-
-def _is_start_of(path, source):
-    """Whether ``source`` begins with everything in ``path``, or is identical."""
-    if os.path.getsize(path) > os.path.getsize(source):
-        return False
-    with open(path, "rb") as placed, open(source, "rb") as book:
-        while chunk := placed.read(1 << 20):
-            if chunk != book.read(len(chunk)):
-                return False
-    return True
-
-
-def _rescan_chapter(row):
-    """The chapter a folder rescan files this row under, or None."""
-    try:
-        return float(row["ChapterNumber"])
-    except (KeyError, TypeError, ValueError):
-        return None
+        with zipfile.ZipFile(left) as one, zipfile.ZipFile(right) as other:
+            found = pages(one)
+            if found:
+                # The list of pages says nothing about their data, so read it.
+                return found == pages(other) and other.testzip() is None
+    except Exception as e:  # zipfile raises many kinds for a file it cannot read
+        logger.fdebug("[MANGA] Comparing whole files, not pages: %s" % e)
+    filecmp.clear_cache()  # It keeps results by size and time, so a changed file could count as the old one.
+    return filecmp.cmp(left, right, shallow=False)
 
 
 def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
@@ -2157,6 +2250,7 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
     skipped = 0
     last_matched_issueid = None
     matched_issueids = []
+    from comicarr.app.manga.manga_parser import outside_series_name
     from comicarr.app.manga.parse import parse_in_series_context
 
     rename_files = getattr(runtime.current().config, "RENAME_FILES", False) is True
@@ -2206,6 +2300,17 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
         # rename the file -- so the name that gets placed is the tagged one.
         matching = volume_issue if volume_number is not None else match_manga_issue(comic_id, parsed)
 
+        # Without the series in its name it may be another book. One of this series that the
+        # library can't list, as "v05-06", still goes into the folder under its own name.
+        stem = os.path.splitext(filename)[0]
+        if matching is None and volume_number is None and outside_series_name(stem, series_name) == stem:
+            logger.warn(
+                "%s %s matches no chapter and does not name %s - not importing it" % (module, filename, series_name)
+            )
+            run.narrate("Matches no chapter or volume of this series, not imported: %s" % filename)
+            skipped += 1
+            continue
+
         # Kept so the download original can be tidied after placement: the
         # tagger copies into CACHE_DIR and returns the CACHE path, so what
         # placement consumes is the copy, not the download.
@@ -2222,55 +2327,40 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
                 filepath = metatag_manga_file(run, deps, filepath, tag_issueid)
                 filename = os.path.basename(filepath)
 
-        # A folder rescan has only the name to go by, and so do library apps.
-        placed_as = filename
-        # A file already in the series folder keeps its name, and so does a
-        # bare number: how "Title 12" is read is the series' own setting.
-        rename = (
-            rename_files
-            and parsed is not None
-            and not os.path.realpath(pre_tag_path).startswith(os.path.realpath(series_folder) + os.sep)
-            and not _new_name_would_hide(os.path.basename(pre_tag_path), series_name)
-            and all(
-                parse_in_series_context(
-                    os.path.basename(pre_tag_path),
-                    series={**comicnzb, "BareNumberMode": mode},
-                    filenames=sibling_names,
-                    series_name=series_name,
-                    issues=series_issues,
-                )
-                == parsed
-                for mode in ("volumes", "chapters")
+        if obfuscated and volume_number is not None:
+            # A folder rescan has only the name to go by.
+            filename = "%s v%s%s" % (
+                common_strings.filesafe(series_name),
+                volume_number.zfill(2),
+                os.path.splitext(filename)[1],
             )
-        )
-        if volume_number is not None and (obfuscated or rename):
-            placed_as = _manga_library_name(comicnzb, series_issues, filename, volume=volume_number)
-        elif (
-            rename
-            and matching is not None
-            and parsed["chapter_number"] is not None
-            and _rescan_chapter(matching) == parsed["chapter_number"]
-        ):
-            placed_as = _manga_library_name(comicnzb, series_issues, filename, chapter=parsed["chapter_number"])
-        # A new name never replaces another file. A scrambled download does: no
-        # rescan could match it under its own name. A download the library already
-        # has under its release name replaces that file, as without renaming.
-        if obfuscated or not (
-            os.path.lexists(os.path.join(series_folder, filename))
-            or _holds_something_else(os.path.join(series_folder, placed_as), filepath)
-        ):
-            filename = placed_as
 
-        dst = os.path.join(series_folder, filename)
-
+        dst = wanted = os.path.join(series_folder, filename)
+        if rename_files:
+            number = {"volume": volume_number, "chapter": parsed["chapter_number"] if parsed is not None else None}
+            if (
+                parsed is not None
+                and (volume_number is not None or (matching is not None and number["chapter"] is not None))
+                # A file already in the series folder keeps its name.
+                and not is_path_within_allowed_dirs(pre_tag_path, [series_folder])
+                and _says_only(os.path.splitext(os.path.basename(pre_tag_path))[0], comicnzb, **number)
+            ):
+                wanted = os.path.join(series_folder, _manga_library_name(comicnzb, series_issues, filename, **number))
         try:
-            placement = deps.place(filepath, dst, Purpose.SERIES, on_existing=OnExisting.DISPLACE)
+            # A file imported from its own place in the library is replaced, by itself with new tags.
+            if rename_files and os.path.realpath(pre_tag_path) != os.path.realpath(dst):
+                names = [os.path.basename(wanted), filename, *(_another_name(filename, n) for n in range(1, 100))]
+                dst, placed = place_under_free_name(filepath, series_folder, names, same_book=_same_book)
+                filename = os.path.basename(dst)
+            else:
+                placement = deps.place(filepath, dst, Purpose.SERIES, on_existing=OnExisting.DISPLACE)
+                placed = placement.outcome is not Outcome.ALREADY_PLACED
         except Exception as e:
             run.log_placement_failure("place", filepath, dst, e)
             run.narrate("Failed to move/copy manga file: %s" % filename)
             continue
 
-        if placement.outcome is Outcome.ALREADY_PLACED:
+        if not placed:
             logger.fdebug("%s Manga file already placed, skipping placement: %s" % (module, filename))
         else:
             logger.info("%s Placed manga file: %s -> %s" % (module, filename, series_folder))
@@ -2297,6 +2387,10 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
                     "%s Unable to remove the pre-tag download original %s [%s] -- it will be re-processed"
                     % (module, pre_tag_path, e)
                 )
+
+        if filepath != pre_tag_path:
+            # The tagged copy has its own folder in the cache.
+            run.tidy(os.path.dirname(filepath), cacheonly=True, placed_path=dst)
 
         run.journal(journal.POST_PROCESSING)
 
@@ -2345,18 +2439,19 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
         run.narrate("Manga post-processing complete: 0 files matched to chapters")
     logger.info("%s Manga post-processing complete for %s: %d files" % (module, series_name, processed))
 
-    # A file that failed the check fails it on every retry, so a run that skipped
+    # A file that failed the check or matched nothing does so on every retry, so a run that skipped
     # one settles what it was grabbed for now: closed under that id if it is in
     # the library, sent to Needs you if not. An import that names no volume or
     # chapter has nothing to settle and ends as before.
     finished = processed > 0
     closing_issueid = last_matched_issueid
     grabbed_issueid = run.context.issue_id
-    if skipped and grabbed_issueid is not None:
+    if processed and grabbed_issueid in matched_issueids:
+        # The journal row stands for what was grabbed, whichever file came last.
         closing_issueid = grabbed_issueid
-        if grabbed_issueid in matched_issueids:
-            finished = True
-        elif _manga_target_in_library(comicnzb, grabbed_issueid):
+    elif skipped and grabbed_issueid is not None:
+        closing_issueid = grabbed_issueid
+        if _manga_target_in_library(comicnzb, grabbed_issueid):
             finished = True
             # Its snatch anchor goes with the close.
             matched_issueids.append(grabbed_issueid)
@@ -2365,7 +2460,7 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
             from comicarr.app.attention import ManualReview, record
 
             logger.warn(
-                "%s [MANGA] %s is not in the library and %d file(s) failed the ZIP check - download sent to Needs you."
+                "%s [MANGA] %s is not in the library and %d file(s) were not imported - download sent to Needs you."
                 % (module, grabbed_issueid, skipped)
             )
             record(
@@ -2381,7 +2476,7 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
 
         run.journal(journal.MOVED, issue_id=closing_issueid)
         complete(run.context, issue_id=closing_issueid, anchor_ids=tuple(matched_issueids), database=db)
-        tidy_manga_folder(run, nzb_dir)
+        tidy_manga_folder(run)
 
     extra = {"comicid": comic_id}
     if last_matched_issueid:
@@ -2418,8 +2513,8 @@ class PostProcessRequest:
 _INPUT = PostProcessInputStage()
 
 
-def _rename(src, dst):
-    return pathlib.Path(src).replace(dst)
+def _rename(deps, src, dst):
+    return deps.place(src, dst, Purpose.RELOCATE, on_existing=OnExisting.REFUSE).destination
 
 
 def process_download(request: PostProcessRequest, *, match: Callable, deps: PostProcessItemDeps):
@@ -2506,11 +2601,22 @@ def process_download(request: PostProcessRequest, *, match: Callable, deps: Post
         extensions=extensions,
         log=log,
         refresh_series=deps.refresh_series,
-        rename=_rename,
+        rename=lambda src, dst: _rename(deps, src, dst),
     )
     run = new_run(matches.nzb_folder, matches.issue_id, matches.issue_arc_id, matches.comic_id, matches.log)
     process_folder_matches(run, deps, matches)
     return run.messages or None
+
+
+def _damaged_since_it_passed(run, path):
+    """Read a file the scan accepted unread, just before importing it."""
+    if path not in run.unread:
+        return False
+    condition = downloads_service.check_and_remember(path)
+    if condition["status"]:
+        return False
+    logger.warn(f"CRC Check: File {path} failed condition check ({condition['quality']}).  Ignoring file.")
+    return True
 
 
 def process_folder_matches(run: PostProcessRun, deps: PostProcessItemDeps, matches):
@@ -2520,6 +2626,7 @@ def process_folder_matches(run: PostProcessRun, deps: PostProcessItemDeps, match
     runs. A scan the rules ended stops there; otherwise each snatched
     download is processed, then the library matches.
     """
+    run.unread = matches.unread
     library = [m.values for m in matches.library]
     arc_only = [m.values for m in matches.arc_only]
     if matches.exit is None:
@@ -2534,6 +2641,8 @@ def process_folder_matches(run: PostProcessRun, deps: PostProcessItemDeps, match
         run.finish(matches.exit)
         return
     for pp in matches.snatched:
+        if _damaged_since_it_passed(run, pp["comiclocation"]):
+            continue
         logger.info("[PPINFO-POST-PROCESSING-ATTEMPT] %s" % pp)
         process_snatched_match(run, deps, tinfo=pp)
     if run.nzb_name != "Manual Run" and not (library or arc_only or matches.snatched):
@@ -2654,13 +2763,12 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
             # and so the legacy unconditional notification.
             completion = None
             if all([runtime.current().config.STORYARCDIR is True, runtime.current().config.COPY2ARCDIR is True]):
+                if not multiple_arcs and _damaged_since_it_passed(run, ofilename):
+                    continue
                 grdst = storyarcs_service.arcformat(
                     ml["StoryArc"], storyarcs_service.spantheyears(ml["StoryArcID"]), ml["Publisher"]
                 )
                 logger.info("grdst: %s" % grdst)
-
-                metaresponse = None
-                tagged = False
 
                 configured.crc(ofilename)
 
@@ -2670,6 +2778,7 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
                     vol_label = ml["Volume"]
 
                 if not multiple_arcs:
+                    tag_folder = None
                     roders = db.select_all(
                         select(storyarcs.c.StoryArc, storyarcs.c.ReadingOrder).where(
                             and_(storyarcs.c.ComicID == ml["ComicID"], storyarcs.c.IssueID == issueid)
@@ -2724,9 +2833,7 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
                                 % (module, filename_in_error)
                             )
                         else:
-                            odir = os.path.split(metaresponse)[0]
-                            ofilename = os.path.split(metaresponse)[1]
-                            tagged = True
+                            tag_folder, ofilename = os.path.split(metaresponse)
                             logger.info(
                                 "%s Sucessfully wrote metadata to .cbz (%s) - Continuing.." % (module, ofilename)
                             )
@@ -2734,17 +2841,8 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
 
                             ai_metatag.after_tagging(metaresponse, issueid, pre_cmtag_info)
 
-                        # An untagged file keeps its own name, not its path.
-                        dfilename = ofilename if tagged else ml["Filename"]
-                    else:
-                        dfilename = ml["Filename"]
-
-                    if tagged:
-                        src_location = odir
-                        grab_src = os.path.join(src_location, ofilename)
-                    else:
-                        src_location = ofilename
-                        grab_src = ofilename
+                    dfilename = ofilename if tag_folder else ml["Filename"]
+                    grab_src = os.path.join(tag_folder, ofilename) if tag_folder else ofilename
 
                     logger.fdebug("%s Source Path : %s" % (module, grab_src))
 
@@ -2782,7 +2880,7 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
                         readord = str(ml["ReadingOrder"])
                     dfilename = "%s-%s" % (readord, new_path_f)
 
-                grab_dst = os.path.join(grdst, dfilename)
+                grab_dst = os.path.join(grdst, os.path.basename(dfilename))
 
                 logger.fdebug("%s Destination Path : %s" % (module, grab_dst))
                 logger.fdebug("%s Source Path : %s" % (module, grab_src))
@@ -2804,8 +2902,8 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
                 try:
                     checkspace = disk_space.get_free_space(grdst)
                     if checkspace is False:
-                        if all([metaresponse is not None, metaresponse != "fail"]):
-                            run.tidy(src_location, True, cacheonly=True)
+                        if tag_folder:
+                            run.tidy(tag_folder, True, cacheonly=True)
                         raise OSError
                     mult_count = False
                     if ml_cnt != multiple_arcs:
@@ -2836,7 +2934,7 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
 
                 if any([runtime.current().config.FILE_OPTS == "move", runtime.current().config.FILE_OPTS == "copy"]):
                     if mult_count is False:
-                        run.tidy(src_location, True, filename=os.path.basename(orig_filename))
+                        run.tidy(tag_folder, True, filename=os.path.basename(orig_filename), placed_path=grab_dst)
                     else:
                         logger.fdebug(
                             "Not deleting %s due to belonging to multiple arcs - will delete in subsequent pass(es)"
@@ -2883,6 +2981,16 @@ def place_arc_only_matches(run: PostProcessRun, deps: PostProcessItemDeps, manua
     return None
 
 
+def _grabbed_among(run, matches):
+    """The issue the claimed journal row was grabbed for, when it is one of several ``matches``."""
+    key = run.context.canonical_release_key
+    if key is None or len(matches) < 2:
+        return None
+    row = journal.read_one(key)
+    grabbed = str((row or {}).get("issueid") or "")
+    return grabbed if any(str(match["IssueID"]) == grabbed for match in matches) else None
+
+
 def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, manual_list, manual_arclist):
     """Process each library match, then post the request's summary."""
 
@@ -2925,6 +3033,7 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
                 dspcname = None
                 dspcyear = None
         i = 0
+        run.closes_with = _grabbed_among(run, manual_list)
 
         for ml in manual_list:
             i += 1
@@ -2936,6 +3045,9 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
             deps.settle(ml["ComicLocation"])
 
             dupthis = downloads_service.duplicate_filecheck(ml["ComicLocation"], ComicID=comicid, IssueID=issueid)
+            # Before the library's own copy makes way for this one.
+            if dupthis["action"] in ("write", "dupe_src") and _damaged_since_it_passed(run, ml["ComicLocation"]):
+                continue
             if dupthis["action"] == "dupe_src" or dupthis["action"] == "dupe_file":
                 if runtime.current().config.DDUMP and not all(
                     [runtime.current().config.DUPLICATE_DUMP is None, runtime.current().config.DUPLICATE_DUMP == ""]
@@ -2948,7 +3060,6 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
             if any([dupthis["action"] == "write", dupthis["action"] == "dupe_src"]):
                 stat = " [%s/%s]" % (i, len(manual_list))
                 _process_library_issue(run, deps, comicid, issueid, issuenumOG, ml, stat)
-                dupthis = None
 
         if run.failed_files == 0:
             if all([run.context.comic_id is not None, run.context.issue_id is None]):
@@ -3027,8 +3138,6 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
         logger.fdebug("%s %s" % (module, global_line))
 
         return run.finish("stop")
-    else:
-        pass
 
 
 def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo=None, manual=None):
@@ -3122,11 +3231,7 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
             if sandwich < 900000:
                 pass
         else:
-            if (
-                any([oneoff is True, issuenzb is None])
-                or all([sandwich is not None, "S" in str(sandwich), oneoff is True])
-                or int(sandwich) >= 900000
-            ):
+            if any([oneoff is True, issuenzb is None]) or int(sandwich) >= 900000:
                 if sandwich is not None and "S" in sandwich:
                     run.narrate("One-off STORYARC mode enabled for Post-Processing for %s" % sarc)
                     logger.info("%s One-off STORYARC mode enabled for Post-Processing for %s" % (module, sarc))
@@ -3240,7 +3345,7 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     readingorder = rdorder
                 logger.fdebug("readingorder: %s" % (readingorder))
 
-                metaresponse = None
+                tag_folder = None
                 configured.crc(os.path.join(location, ofilename))
 
                 if (
@@ -3291,21 +3396,14 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                             % (module, filename_in_error)
                         )
                     else:
-                        odir = os.path.split(metaresponse)[0]
-                        ofilename = os.path.split(metaresponse)[1]
-                        os.path.splitext(metaresponse)[1]
+                        tag_folder, ofilename = os.path.split(metaresponse)
                         logger.info("%s Sucessfully wrote metadata to .cbz (%s) - Continuing.." % (module, ofilename))
                         run.narrate("Sucessfully wrote metadata to .cbz (%s) - proceeding..." % ofilename)
 
                         ai_metatag.after_tagging(metaresponse, issueid, pre_cmtag_info)
 
-                dfilename = ofilename
-                if metaresponse:
-                    src_location = odir
-                else:
-                    src_location = location
-
-                grab_src = os.path.join(src_location, ofilename)
+                dfilename = os.path.basename(ofilename)
+                grab_src = os.path.join(tag_folder or location or run.nzb_folder, ofilename)
                 run.narrate("Source Path : %s" % grab_src)
                 logger.info("%s Source Path : %s" % (module, grab_src))
 
@@ -3336,12 +3434,7 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                         dfilename = str(readord) + "-" + dfilename
                     else:
                         dfilename = ofilename
-                    grab_dst = os.path.join(grdst, dfilename)
-                else:
-                    grab_dst = os.path.join(grdst, dfilename)
-
-                if not os.path.exists(grab_dst) or grab_src == grab_dst:
-                    grab_dst = os.path.join(grdst, os.path.split(dfilename)[1])
+                grab_dst = os.path.join(grdst, os.path.basename(dfilename))
 
                 run.narrate("Destination Path : %s" % grab_dst)
 
@@ -3355,8 +3448,8 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                 try:
                     checkspace = disk_space.get_free_space(grdst)
                     if checkspace is False:
-                        if all([metaresponse != "fail", metaresponse is not None]):
-                            run.tidy(src_location, True, cacheonly=True)
+                        if tag_folder:
+                            run.tidy(tag_folder, True, cacheonly=True)
                         raise OSError
                     deps.place(grab_src, grab_dst, Purpose.SERIES, on_existing=OnExisting.UNGUARDED)
                 except Exception as e:
@@ -3367,7 +3460,7 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                 run.journal("moved", issue_id=issueid, issue_arc_id=issuearcid)
 
                 if any([runtime.current().config.FILE_OPTS == "move", runtime.current().config.FILE_OPTS == "copy"]):
-                    run.tidy(src_location, True, filename=os.path.basename(orig_filename))
+                    run.tidy(tag_folder, True, filename=os.path.basename(orig_filename), placed_path=grab_dst)
 
                 completion = complete(
                     run.context,
@@ -3417,8 +3510,6 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     placed_path=grab_dst,
                     issue_id=issueid,
                 )
-
-                run.journal("post_processed", issue_id=issueid, issue_arc_id=issuearcid)
 
                 return run.finish("stop")
 

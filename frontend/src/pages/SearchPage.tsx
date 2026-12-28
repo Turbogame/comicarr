@@ -31,7 +31,7 @@ import SearchResultsGrid from "@/components/search/SearchResultsGrid";
 import { Skeleton } from "@/components/ui/skeleton";
 import EmptyState from "@/components/ui/EmptyState";
 import { cn } from "@/lib/utils";
-import { forgetFailedAdds } from "@/lib/seriesAdds";
+import { forgetFailedAdds, startSearchVisit } from "@/lib/seriesAdds";
 import { SEGMENTED_GROUP, SEGMENTED_ITEM } from "@/lib/segmented";
 import { DataTableFooter } from "@/components/data-table/DataTableFooter";
 import type { ContentType, SearchResult } from "@/types/entities";
@@ -122,7 +122,6 @@ export default function SearchPage() {
   const rawType = searchParams.get("type");
   const urlType: ContentType | null =
     rawType === "manga" ? "manga" : rawType === "comic" ? "comic" : null;
-  // Until settings load, every source reads as off, so trust the URL then.
   // Falling back early flipped a reloaded ?type=manga page to Comics (#1497).
   const searchMode: ContentType = urlType
     ? !isLoaded
@@ -136,7 +135,10 @@ export default function SearchPage() {
       ? "comic"
       : "manga";
 
-  useEffect(() => forgetFailedAdds, []);
+  useEffect(() => {
+    startSearchVisit();
+    return forgetFailedAdds;
+  }, []);
 
   const [searchQuery, setSearchQuery] = useState(urlQuery);
   const resultsRef = useRef<HTMLDivElement>(null);

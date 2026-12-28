@@ -1,11 +1,13 @@
 import { ph, t } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ChevronRight, FolderPlus, Loader2, Plus } from "lucide-react";
 import { useAddComic, useAddManga } from "@/hooks/useSearch";
 import {
   acceptSeriesAdd,
+  mayOpenSeries,
+  moveOn,
   refuseSeriesAdd,
   startSeriesAdd,
   useSeriesAdd,
@@ -34,6 +36,15 @@ interface SearchAddButtonProps {
   inLibraryClass?: string;
 }
 
+/** What people do on the page when they are not waiting for the series they added. */
+const MOVED_ON_EVENTS = [
+  "pointerdown",
+  "pointermove",
+  "keydown",
+  "wheel",
+  "touchmove",
+];
+
 export default function SearchAddButton({
   comic,
   contentType,
@@ -57,37 +68,93 @@ export default function SearchAddButton({
 
   const isManga = contentType === "manga";
 
+  const navigate = useNavigate();
+  const resultRef = useRef<Element | null>(null);
+  // From Add until the series opens, the add fails or the user goes on.
+  const isWaitingRef = useRef(false);
+  const isRunning = running?.state === "adding";
+  // A guessed failure may still turn out well, see `recheckSeriesAdds`.
+  const isUndecided = isRunning || !!running?.isGuess;
+
+  useEffect(() => {
+    if (!isUndecided) return;
+
+    const noteMovedOn = (event: Event) => {
+      if (!isWaitingRef.current) return;
+      const target = event.target as Element;
+      if (event.type === "pointermove") {
+        // The folder dialog leaves the pointer on any result: that one counts
+        // as the own one.
+        resultRef.current ??= target.closest("[data-search-result]");
+        if (!resultRef.current || resultRef.current.contains(target)) return;
+      }
+      // The second half of a double click.
+      if (event.type === "pointerdown" && buttonRef.current?.contains(target)) {
+        return;
+      }
+      // Trying again after a guessed failure is a new start.
+      if (!isRunning) isWaitingRef.current = false;
+      else moveOn();
+    };
+
+    const options = { capture: true, passive: true };
+    for (const type of MOVED_ON_EVENTS) {
+      window.addEventListener(type, noteMovedOn, options);
+    }
+    return () => {
+      for (const type of MOVED_ON_EVENTS) {
+        window.removeEventListener(type, noteMovedOn, options);
+      }
+    };
+  }, [isUndecided, isRunning]);
+
+  // Open the series for someone who waits for it. Others get a link.
+  const openableId =
+    running?.state === "added" || (isRunning && running.hasPage)
+      ? running.libraryId
+      : null;
+  useEffect(() => {
+    if (!isWaitingRef.current || (!openableId && isUndecided)) return;
+    isWaitingRef.current = false;
+    if (openableId && mayOpenSeries()) navigate(`/library/${openableId}`);
+  }, [openableId, isUndecided, navigate]);
+
   const add = async (folder?: string) => {
-    startSeriesAdd(resultId, comic.name);
+    const attempt = startSeriesAdd(resultId, comic.name);
+    isWaitingRef.current = true;
+    let response: { comicid?: string };
     try {
       const input = folder ? { id: resultId, folder } : resultId;
-      const response = (
+      response = (
         isManga
           ? await addMangaMutation.mutateAsync(input)
           : await addComicMutation.mutateAsync(input)
-      ) as {
-        comicid?: string;
-      };
-      const accepted = acceptSeriesAdd(resultId, response?.comicid ?? resultId);
-      // Forgotten: it failed, or was deleted, before the answer.
-      if (!accepted) return;
-      if (accepted.state === "failed") {
-        // Its failure was reported first; under its own ID it is shown already.
-        if (accepted.libraryId === resultId) return;
-        throw new Error(t`Couldn't add ${ph({ label: accepted.name })}`);
-      }
-      addToast({
-        type: "success",
-        title: isManga ? t`Adding manga...` : t`Adding comic...`,
-        description: folder
-          ? t`${ph({ name: comic.name })} is being added to ${folder}. Please wait...`
-          : t`${ph({ name: comic.name })} is being added to your library. Please wait...`,
-        duration: 5000,
-      });
+      ) as typeof response;
     } catch (err) {
-      refuseSeriesAdd(resultId);
-      throw err;
+      if (refuseSeriesAdd(resultId, attempt)) throw err;
+      return;
     }
+    const accepted = acceptSeriesAdd(
+      resultId,
+      attempt,
+      response?.comicid ?? resultId,
+    );
+    // Forgotten: it failed, or was deleted, before the answer. Or it was added
+    // again.
+    if (!accepted) return;
+    if (accepted.state === "failed") {
+      // Its failure was reported first; under its own ID it is shown already.
+      if (accepted.libraryId === resultId) return;
+      throw new Error(t`Couldn't add ${ph({ label: accepted.name })}`);
+    }
+    addToast({
+      type: "success",
+      title: isManga ? t`Adding manga...` : t`Adding comic...`,
+      description: folder
+        ? t`${ph({ name: comic.name })} is being added to ${folder}. Please wait...`
+        : t`${ph({ name: comic.name })} is being added to your library. Please wait...`,
+      duration: 5000,
+    });
   };
 
   const showFailure = (err: unknown) => {
@@ -100,6 +167,7 @@ export default function SearchAddButton({
 
   const handleAdd = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
+    resultRef.current = e.currentTarget.closest("[data-search-result]");
     try {
       await add();
     } catch (err) {
@@ -108,6 +176,7 @@ export default function SearchAddButton({
   };
 
   const handleFolderAdd = async () => {
+    resultRef.current = null;
     setFolderError(null);
     try {
       await add(folder.trim());
@@ -233,14 +302,12 @@ export default function SearchAddButton({
     );
   }
 
-  const isAdding = running?.state === "adding";
-
   return (
     <div className={`inline-flex gap-1 ${className}`}>
       <button
         ref={buttonRef}
         type="button"
-        onClick={isAdding ? undefined : handleAdd}
+        onClick={isRunning ? undefined : handleAdd}
         onFocus={() => {
           focusedRef.current = true;
         }}
@@ -248,26 +315,26 @@ export default function SearchAddButton({
           focusedRef.current = false;
         }}
         // Not `disabled`, which would drop the keyboard focus.
-        aria-disabled={isAdding}
+        aria-disabled={isRunning}
         aria-label={
-          isAdding
+          isRunning
             ? t`Adding ${ph({ name: comic.name })}`
             : t`Add ${ph({ name: comic.name })}`
         }
         className={`${baseClass} flex-1 ${
-          isAdding
+          isRunning
             ? "cursor-default text-muted-foreground"
             : "text-foreground hover:border-border-emphasis hover:bg-surface-2"
         }`}
       >
-        {isAdding ? (
-          <Loader2 className="size-3.5 animate-spin" />
+        {isRunning ? (
+          <Loader2 className="size-3.5 shrink-0 animate-spin" />
         ) : (
           <Plus className="size-3.5" />
         )}
-        {isAdding ? t`Adding…` : t`Add`}
+        {isRunning ? t`Adding…` : t`Add`}
       </button>
-      {!isAdding && (
+      {!isRunning && (
         <button
           type="button"
           onClick={(e) => {

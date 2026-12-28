@@ -7,13 +7,7 @@
 #  the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
 
-"""Characterization: the outgoing request each notifier makes for a snatch and a download.
-
-Each case calls a notifier exactly the way its production caller does: the snatch
-calls mirror ``search.notify_snatch`` and the download calls mirror
-``PostProcessor._run_notifiers``. HTTP and SMTP are mocked; the assertions pin the
-URL and payload that leave the process, so moving the module cannot change them.
-"""
+"""Characterization: the outgoing request each notifier makes for a snatch and a download."""
 
 import importlib
 import json
@@ -64,7 +58,7 @@ def _prowl_body(mock_https_connection):
     connection = mock_https_connection["connection"]
     method, path = connection.request.call_args.args
     assert (method, path) == ("POST", "/publicapi/add")
-    mock_https_connection["class"].assert_called_once_with("api.prowlapp.com")
+    mock_https_connection["class"].assert_called_once_with("api.prowlapp.com", timeout=30)
     return urllib.parse.parse_qs(connection.request.call_args.kwargs["body"])
 
 
@@ -173,7 +167,7 @@ def test_telegram_download(notifiers, post, sample_image_base64):
 
 
 def _email_sent(mock_smtp):
-    mock_smtp["SMTP"].assert_called_once_with("smtp.example.com", "587")
+    mock_smtp["SMTP"].assert_called_once_with("smtp.example.com", "587", timeout=60)
     smtp = mock_smtp["smtp_instance"]
     smtp.starttls.assert_called_once()
     smtp.login.assert_called_once_with("smtp_user", "smtp_pass")

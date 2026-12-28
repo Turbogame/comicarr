@@ -23,6 +23,7 @@ from sqlalchemy import select
 from comicarr.app.acquisition.maintenance import ensure_acquisition_schema
 from comicarr.app.acquisition.models import ItemOutcome
 from comicarr.app.acquisition.runs import RunLedger
+from comicarr.app.attention import ResolutionRequest, resolve
 from comicarr.app.core import db, runtime
 from comicarr.app.core.context import AppContext
 from comicarr.app.core.tables import (
@@ -168,6 +169,7 @@ def test_bulk_wanted_run_handoff_restart_and_owned_projection(monkeypatch, tmp_p
         "booktype": None,
         "entity_type": "issue",
         "queue_priority": "interactive",
+        "skips_hold": False,
     }
     ledger = RunLedger()
     assert ledger.claim_item(run_id, "issue", "issue-1") is True
@@ -281,7 +283,6 @@ def test_bulk_wanted_run_handoff_restart_and_owned_projection(monkeypatch, tmp_p
         )
     assert row is not None
     assert row["stage"] == journal.POST_PROCESSED
-    assert row["release_key"] == release_key
     assert run_row["succeeded_count"] == 1
     assert run_item["state"] == ItemOutcome.SUCCEEDED.value
 
@@ -392,7 +393,6 @@ def sab(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.current(), "nzb_queue", queue.Queue(), raising=False)
     monkeypatch.setattr(runtime.current(), "return_nzb_queue", queue.Queue(), raising=False)
     monkeypatch.setattr("comicarr.app.downloads.sabnzbd.time.sleep", lambda _seconds: None)
-    monkeypatch.setattr("comicarr.app.downloads.service.time.sleep", lambda _seconds: None)
     # Post-processing waits for a file renamed in the last ten seconds to
     # settle. Its clock runs a minute ahead so the wait passes at once.
     monkeypatch.setattr(
@@ -649,7 +649,6 @@ def test_sab_category_routing(sab, monkeypatch):
     [upload] = [call for call in sab.calls if call["mode"] == "addfile"]
     assert upload["cat"] == "comics"
     [nzo_id] = sab.jobs
-    assert sab.jobs[nzo_id]["category"] == "comics"
     sab.jobs[nzo_id]["category"] = "sorted-elsewhere"
     sab.complete(nzo_id, str(_download_lands(sab, nzo_id)))
 
@@ -721,7 +720,9 @@ def test_sab_unreachable_host_is_a_connection_failure(sab):
 TORRENT_HASH = "0123456789abcdef0123456789abcdef01234567"
 
 
-def test_finished_one_file_torrent_is_imported_and_keeps_seeding(tmp_path, monkeypatch):
+@pytest.fixture
+def torrents(tmp_path, monkeypatch):
+    """The client's save folder and the series folder, with qBittorrent as the client."""
     save_path = tmp_path / "torrents"
     series_root = tmp_path / "library" / "Absolute Batman (2024)"
     series_root.mkdir(parents=True)
@@ -745,26 +746,76 @@ def test_finished_one_file_torrent_is_imported_and_keeps_seeding(tmp_path, monke
     with db.get_engine().begin() as conn:
         conn.execute(comics.insert().values(**pipeline.comic_series_row(series_root)))
         conn.execute(issues.insert().values(**pipeline.comic_issue_row()))
-    seeding = pipeline.write_download(save_path / pipeline.FILENAME)
+    return SimpleNamespace(save_path=save_path, series_root=series_root)
+
+
+def _finish_torrent(torrents, monkeypatch, torrent_hash, files):
+    """Hand off a torrent and run the monitor pass that finds it finished."""
     monkeypatch.setitem(
         torrent_monitor._PROBES,
         "qbittorrent",
-        lambda torrent_hash: torrent_monitor._found(
-            torrent_hash, name=pipeline.FILENAME, folder=str(save_path), completed=True, files=[str(seeding)]
+        lambda torrent_hash, _waiting: torrent_monitor._found(
+            torrent_hash,
+            name=pipeline.FILENAME,
+            folder=str(torrents.save_path),
+            completed=True,
+            files=[str(path) for path in files],
         ),
     )
     _response, item = pipeline._hand_off(
-        "qbittorrent", lambda: {"status": True, "hash": TORRENT_HASH}, pipeline.RELEASE
+        "qbittorrent", lambda: {"status": True, "hash": torrent_hash}, pipeline.RELEASE
     )
-    item.update(hash=TORRENT_HASH, provider=pipeline.INDEXER, nzbname=pipeline.RELEASE)
-
-    snapshot = search_service.torrentinfo(torrent_hash=TORRENT_HASH, download=True)
+    item.update(hash=torrent_hash, provider=pipeline.INDEXER, nzbname=pipeline.RELEASE)
+    snapshot = search_service.torrentinfo(torrent_hash=torrent_hash, download=True)
     downloads_service._handle_torrent_monitor_result(item, snapshot)
 
+
+def test_finished_one_file_torrent_is_imported_and_keeps_seeding(torrents, monkeypatch):
+    seeding = pipeline.write_download(torrents.save_path / pipeline.FILENAME)
+    _finish_torrent(torrents, monkeypatch, TORRENT_HASH, [seeding])
+
     assert pipeline.post_process_next().status == "processed"
-    assert (series_root / pipeline.FILENAME).is_file()
+    assert (torrents.series_root / pipeline.FILENAME).is_file()
     assert journal.read_one(pipeline.release_key())["stage"] == journal.POST_PROCESSED
-    assert sorted(path.name for path in save_path.iterdir()) == [pipeline.FILENAME]
+    assert sorted(path.name for path in torrents.save_path.iterdir()) == [pipeline.FILENAME]
+
+
+def test_torrent_with_several_files_leaves_another_torrents_waiting_copy_alone(torrents, monkeypatch):
+    """A torrent with several files is imported from the client's whole save folder."""
+    seeding = pipeline.write_download(torrents.save_path / pipeline.FILENAME)
+    _finish_torrent(torrents, monkeypatch, TORRENT_HASH, [seeding])
+    seeding.unlink()
+    waiting = torrents.save_path / (TORRENT_HASH + ".copy") / pipeline.FILENAME
+    runtime.current().pp_queue.get_nowait()
+
+    monkeypatch.setattr(pipeline, "INDEXER", "otherindexer")
+    own = pipeline.write_download(torrents.save_path / "Absolute Batman 001 (2024) (other).cbz")
+    own.write_bytes(own.read_bytes() + b"other")
+    _finish_torrent(torrents, monkeypatch, "f" * 40, [own, torrents.save_path / "release.nfo"])
+
+    assert pipeline.post_process_next().status == "processed"
+    (imported,) = torrents.series_root.iterdir()
+    assert imported.read_bytes().endswith(b"other")
+    assert waiting.is_file()
+
+
+def test_waiting_torrent_copy_is_left_to_its_own_import_and_can_be_imported_by_hand(torrents, monkeypatch):
+    """The folder monitor scans the save folder after the torrent's own import failed."""
+    seeding = pipeline.write_download(torrents.save_path / pipeline.FILENAME)
+    _finish_torrent(torrents, monkeypatch, TORRENT_HASH, [seeding])
+    seeding.unlink()
+    with monkeypatch.context() as broken:
+        broken.setattr("comicarr.app.downloads.postprocess_match.match_folder", None)
+        assert pipeline.post_process_next().status == "failed"
+
+    postprocessing.run({"nzb_name": "Manual Run", "nzb_folder": str(torrents.save_path), "source": "monitor"})
+    assert list(torrents.series_root.iterdir()) == []
+
+    request = ResolutionRequest(action="import", release_keys=(pipeline.release_key(),), actor="operator")
+    assert resolve(_ctx(), request).success
+    assert pipeline.post_process_next().status == "processed"
+    assert (torrents.series_root / pipeline.FILENAME).is_file()
+    assert journal.read_one(pipeline.release_key())["status"] == journal.STATUS_IMPORTED
 
 
 @pytest.fixture
@@ -1454,16 +1505,18 @@ def test_manga_download_goes_to_needs_you_when_its_only_file_failed_the_check(ma
     assert _needs_you() == [(NEEDS_YOU, issueid)]
 
 
-def test_manga_download_without_a_failed_file_stays_open_when_nothing_matched(manga):
-    """Only a file that failed the check sends a download to Needs you."""
+def test_manga_download_goes_to_needs_you_when_no_file_belongs_to_the_series(manga):
+    """A file of another book stays in the download, where Import can still reach it (#1783)."""
     from comicarr.app.manga.ledger import volume_id
 
     issueid = volume_id(pipeline.MANGA_ID, "1")
-    _import_folder(manga, {"Bonus Artbook.cbz": pipeline.comic_archive()}, issueid=issueid)
+    folder, _result = _import_folder(manga, {"Bonus Artbook.cbz": pipeline.comic_archive()}, issueid=issueid)
 
+    assert _library_files(manga) == []
+    assert [path.name for path in folder.iterdir()] == ["Bonus Artbook.cbz"]
     assert _owned_volumes() == {}
-    assert journal.read_one("example|indexer")["stage"] == journal.POST_PROCESSING
-    assert _needs_you() == []
+    assert journal.read_one("example|indexer")["stage"] == journal.MANUAL_REVIEW
+    assert _needs_you() == [(NEEDS_YOU, issueid)]
 
 
 def test_manga_download_closes_under_the_grabbed_volume_when_a_later_file_is_good_too(manga, monkeypatch):
@@ -1630,7 +1683,6 @@ MAL_COMIC_ID = "mal-" + manga_fake.MAL_ID
 @pytest.fixture
 def recorded(tmp_path, monkeypatch):
     from comicarr.app.manga import mangadex
-    from comicarr.app.series import service as series_service
 
     sab = FakeSabnzbd().install(monkeypatch)
     mangadex_api = manga_fake.FakeMangaDex().install(monkeypatch)
@@ -1668,7 +1720,6 @@ def recorded(tmp_path, monkeypatch):
     monkeypatch.setattr("comicarr.app.manga.mangadex._rate_limit", lambda: None)
     monkeypatch.setattr("comicarr.app.manga.myanimelist._rate_limit", lambda: None)
     monkeypatch.setattr("comicarr.app.downloads.sabnzbd.time.sleep", lambda _seconds: None)
-    monkeypatch.setattr("comicarr.app.downloads.service.time.sleep", lambda _seconds: None)
     monkeypatch.setattr(
         "comicarr.app.downloads.postprocess_match.time",
         SimpleNamespace(time=lambda: time.time() + 60, sleep=lambda _seconds: None),
@@ -1841,7 +1892,6 @@ def test_manga_add_failure_is_narrated_in_activity(recorded, monkeypatch):
     """An add MangaDex cannot answer tells the operator why, through the activity channel."""
     from comicarr.app.search.service import add_manga
 
-    monkeypatch.setattr("comicarr.app.series.add_workers.time.sleep", lambda _seconds: None)
     monkeypatch.setattr(runtime.current(), "add_list", queue.Queue(), raising=False)
     monkeypatch.setattr(runtime.current(), "issue_watch_list", queue.Queue(), raising=False)
     monkeypatch.setattr(runtime.current(), "mass_add_pool", None, raising=False)

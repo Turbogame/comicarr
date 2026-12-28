@@ -3,6 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "../test-utils";
 import {
+  acceptSeriesAdd,
+  DOUBTFUL_ADD_MS,
+  giveUpDoubtfulAdds,
+  recheckSeriesAdds,
   refuseSeriesAdd,
   settleSeriesAdd,
   startSeriesAdd,
@@ -482,8 +486,7 @@ describe("SearchPage sorting by year or issue count", () => {
       ...row,
       in_library: true,
     }));
-    startSeriesAdd("5Alpha", "Alpha");
-    refuseSeriesAdd("5Alpha");
+    refuseSeriesAdd("5Alpha", startSeriesAdd("5Alpha", "Alpha"));
     const first = render(<SearchPage />, { useMemoryRouter: true, route });
     await answer(listed);
     expect(
@@ -496,6 +499,37 @@ describe("SearchPage sorting by year or issue count", () => {
     expect(
       await screen.findByRole("link", { name: "Open Alpha" }),
     ).toBeTruthy();
+  });
+
+  it("offers Add again for an add without news for long", async () => {
+    server.use(
+      http.get("/api/series/5Alpha", () =>
+        HttpResponse.json({ detail: "Not found" }, { status: 404 }),
+      ),
+    );
+    const { answer } = answers();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now");
+    const attempt = startSeriesAdd("5Alpha", "Alpha");
+    acceptSeriesAdd("5Alpha", attempt, "5Alpha");
+    // Without a time of missing reports, it runs as long as it takes.
+    clock.mockReturnValue(now + DOUBTFUL_ADD_MS);
+    giveUpDoubtfulAdds();
+    await recheckSeriesAdds(false);
+    const first = render(<SearchPage />, { useMemoryRouter: true, route });
+    await answer(whole(["Alpha"]));
+    expect(
+      await screen.findByRole("button", { name: "Adding Alpha" }),
+    ).toBeTruthy();
+    first.unmount();
+
+    clock.mockReturnValue(now + DOUBTFUL_ADD_MS * 2);
+    render(<SearchPage />, { useMemoryRouter: true, route });
+    await answer(whole(["Alpha"]));
+    expect(
+      await screen.findByRole("button", { name: "Add Alpha" }),
+    ).toBeTruthy();
+    clock.mockRestore();
   });
 
   it("forgets the kept rows when another sort is chosen", async () => {

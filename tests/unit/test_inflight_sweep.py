@@ -259,17 +259,38 @@ def test_a_recheck_that_fails_the_row_and_then_raises_leaves_it_failed(monkeypat
     payload = {"issueid": "I1", "comicid": "C1", "hash": "abc123", recovery.RECHECK_FLAG: True}
     _insert(key, journal.SNATCHED, payload, downloader_type="torrent", hash="abc123")
 
-    def fail_the_row_then_raise(row, probes=None):
+    def fail_the_row_then_raise(row):
         journal.mark_failed(key, "download_gone")
         raise RuntimeError("reconciliation broke")
 
     monkeypatch.setattr(recovery, "_resolve_row", fail_the_row_then_raise)
 
-    assert recovery.replay_pipeline()["actions"] == {"error": 1}
+    with pytest.raises(RuntimeError):
+        recovery.recheck(_row(key))
 
     assert _row(key)["stage"] == journal.FAILED
     assert _row(key)["fail_reason"] == "download_gone"
     assert _payload(key)["hash"] == "abc123"
+
+
+def test_a_failure_recorded_while_a_recheck_clears_the_flag_is_kept(monkeypatch):
+    key = "failed-meanwhile"
+    payload = {"issueid": "I1", "comicid": "C1", "hash": "abc123", recovery.RECHECK_FLAG: True}
+    _insert(key, journal.SNATCHED, payload, downloader_type="qbittorrent", hash="abc123")
+    prior_context = journal._prior_context
+
+    def fail_the_row_first(conn, release_key):
+        monkeypatch.setattr(journal, "_prior_context", prior_context)
+        journal.mark_failed(key, "download_gone")
+        return prior_context(conn, release_key)
+
+    monkeypatch.setattr(journal, "_prior_context", fail_the_row_first)
+
+    assert recovery.recheck(_row(key)) == "skip-terminal"
+
+    assert _row(key)["stage"] == journal.FAILED
+    assert _row(key)["fail_reason"] == "download_gone"
+    assert _row(key)["hash"] == "abc123"
 
 
 def test_a_recheck_that_raises_is_tried_again_on_the_next_pass(monkeypatch):
