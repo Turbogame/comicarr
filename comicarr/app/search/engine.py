@@ -63,7 +63,7 @@ from comicarr.app.core.tables import (
     storyarcs,
     weekly,
 )
-from comicarr.app.downloads import failed, getcomics, handoff, nzbget, sabnzbd, snatch_record, snatch_script
+from comicarr.app.downloads import failed, getcomics, grabs, handoff, nzbget, sabnzbd, snatch_record, snatch_script
 from comicarr.app.downloads import service as downloads_service
 from comicarr.app.downloads.ddl import external_server as exs
 from comicarr.app.downloads.torrent import monitor as torrent_monitor
@@ -890,7 +890,10 @@ def _search_init(
                             )
                         )
 
-                if interactive:
+                if interactive and chktpb == 1 and 1 < tmp_cmloopit < 4:
+                    # A collected edition is usually named without a number, which the last pass asks for (#1900).
+                    tmp_cmloopit = 1
+                elif interactive:
                     tmp_cmloopit = 0 if (pack_title_pass and tmp_cmloopit > 0) else -1
                 else:
                     tmp_cmloopit -= 1
@@ -1649,8 +1652,16 @@ def NZB_SEARCH(
                                 is_info["foundc"]["rate_limited"] = True
                                 verified_matches = "no results"
                                 is_info["foundc"]["status"] = False
+                                progress.report_provider_failure(nzbprov, "rate_limited", "API limit reached.")
                             else:
                                 logger.warn("API Error. Check the error message and take action if required.")
+                                progress.report_provider_failure(
+                                    nzbprov,
+                                    "request_error",
+                                    redact_sensitive_text(
+                                        verified_matches["feed"]["error"]["description"], secrets=(apikey,)
+                                    ),
+                                )
                                 verified_matches = "no results"
                                 is_info["foundc"]["status"] = False
                             break
@@ -1661,6 +1672,10 @@ def NZB_SEARCH(
                         if verified_matches.get("version") == "" and not entries:
                             # A page instead of a feed, such as a login or a bot check.
                             fast_start.failed(indexer_key, tmpprov)
+                            logger.warn("[NZB-SEARCH] %s answered with something other than a feed." % nzbprov)
+                            progress.report_provider_failure(
+                                nzbprov, "request_error", "The indexer answered with a page instead of search results."
+                            )
                         else:
                             fast_start.answered(indexer_key, tmpprov, returned)
                         if cmloopit == 0 and not unfiltered_pass_active():
@@ -1883,6 +1898,33 @@ def verification(verified_matches, is_info):
     return is_info
 
 
+def _manga_volume_source(issueid):
+    """A recorded manga volume in the shape of an issues row, or None. A volume has no dates."""
+    volume = manga_volumes.find_volume(issueid)
+    comic = volume and db.select_one(select(comics).where(comics.c.ComicID == volume["ComicID"]))
+    if not comic:
+        return None
+    return {
+        "IssueID": volume["VolumeID"],
+        "ComicID": volume["ComicID"],
+        "ComicName": comic["ComicName"],
+        "Issue_Number": volume["VolumeNumber"],
+        "VolumeNumber": volume["VolumeNumber"],
+        "Status": volume["Status"],
+        "SeriesStatus": comic["Status"],
+        "IssueDate": "0000-00-00",
+        "ReleaseDate": "0000-00-00",
+        "DigitalDate": "0000-00-00",
+    }
+
+
+def _library_lists_issue(issueid):
+    return any(
+        db.select_one(select(table.c.IssueID).where(table.c.IssueID == issueid)) is not None
+        for table in (issues, annuals)
+    )
+
+
 def _search_source_for_issue(issueid, entity_type=None):
     """Resolve an explicit durable entity identity without table-order ambiguity."""
 
@@ -1901,7 +1943,8 @@ def _search_source_for_issue(issueid, entity_type=None):
     if normalized_type == "story_arc":
         return db.select_one(select(storyarcs).where(storyarcs.c.IssueArcID == issueid)), "story_arc", True
     if normalized_type == "issue":
-        return db.select_one(select(issues).where(issues.c.IssueID == issueid)), "want", False
+        result = db.select_one(select(issues).where(issues.c.IssueID == issueid))
+        return result or _manga_volume_source(issueid), "want", False
 
     result = db.select_one(select(issues).where(issues.c.IssueID == issueid, issues.c.ComicID.is_not(None)))
     if result is not None:
@@ -2419,6 +2462,9 @@ def searchforissue(
                                 "booktype": booktype,
                                 "entity_type": "annual" if result.get("mode") == "want_ann" else "issue",
                             }
+                            if result["mode"] == "story_arc" and not _library_lists_issue(result["IssueID"]):
+                                # Only the arc knows this issue, so the search has to look it up there.
+                                search_values |= {"issueid": result["IssueArcID"], "entity_type": "story_arc"}
                             command = SearchCommand.from_mapping(search_values)
                             if (command.entity_type, command.issueid) in waiting:
                                 already_waiting += 1
@@ -2747,13 +2793,18 @@ def searchforissue(
                     logger.fdebug("Unable to locate IssueID - you probably should delete/refresh the series.")
                     return
 
-                if not manual:
+                is_volume = "SeriesStatus" in result
+                if is_volume:
+                    if not manual and (result["Status"] or result["SeriesStatus"] == "Paused"):
+                        logger.fdebug("Volume %s is grabbed, here, ignored or paused: not searching it" % issueid)
+                        return {"status": "BLOCKED", "reason": "volume is not wanted"}
+                elif not manual:
                     if smode == "story_arc":
                         issnumb = result["IssueNumber"]
                     else:
                         issnumb = result["Issue_Number"]
                     checkit = searchforissue_checker(
-                        result["IssueID"],
+                        issueid if smode == "story_arc" else result["IssueID"],
                         result["ReleaseDate"],
                         result["IssueDate"],
                         result["DigitalDate"],
@@ -2761,7 +2812,7 @@ def searchforissue(
                             "ComicName": result["ComicName"],
                             "Issue_Number": issnumb,
                             "ComicID": result["ComicID"],
-                            "entity_type": "annual" if smode == "want_ann" else "issue",
+                            "entity_type": {"want_ann": "annual", "story_arc": "story_arc"}.get(smode, "issue"),
                         },
                     )
                     if checkit["status"] is False:
@@ -2822,6 +2873,8 @@ def searchforissue(
                         # missing or does not carry these columns must still be
                         # searched (by issue number), never fail outright.
                         manga_keys = set(manga_row.keys()) if manga_row is not None else set()
+                        if is_volume:
+                            manga_volume_number = result["VolumeNumber"]
                         if "ChapterNumber" in manga_keys:
                             manga_chapter_number = manga_row["ChapterNumber"]
                         if "VolumeNumber" in manga_keys:
@@ -2859,14 +2912,11 @@ def searchforissue(
                             manga_volume_number = comicvine_volume
                             booktype = "Manga"
 
-                if all([IssueDate == "0000-00-00", StoreDate == "0000-00-00"]):
-                    IssueYear = SeriesYear
-                else:
-                    if StoreDate == "0000-00-00":
-                        if IssueDate != "0000-00-00":
-                            IssueYear = str(IssueDate)[:4]
-                    else:
-                        IssueYear = str(StoreDate)[:4]
+                IssueYear = SeriesYear
+                for release_date in (StoreDate, IssueDate):
+                    if release_date not in (None, "", "None", "0000-00-00"):
+                        IssueYear = str(release_date)[:4]
+                        break
 
                 foundNZB, prov = search_init(
                     ComicName,
@@ -2919,7 +2969,7 @@ def searchforissue(
                     "err_text": err_text,
                     "traceback": tracebackline,
                     "comicname": result["ComicName"],
-                    "issuenumber": result["Issue_Number"],
+                    "issuenumber": issnumb if smode == "story_arc" else result["Issue_Number"],
                     "issueid": result["IssueID"],
                     "comicid": result["ComicID"],
                     "smode": smode,
@@ -3137,6 +3187,10 @@ def searcher(
     except Exception:
         IssueArcID = None
 
+    if IssueArcID is not None and IssueID is not None and not _library_lists_issue(IssueID):
+        # Only the arc knows this issue, so the download carries the arc's id and is filed by it.
+        IssueID = None
+
     journal_issueid = IssueID if IssueID is not None else IssueArcID
     from comicarr.app.downloads import journal as pipeline_journal
 
@@ -3191,6 +3245,11 @@ def searcher(
             logger.info("Found %s (%s) #%s using %s" % (ComicName, comyear, IssueNumber, tmpprov))
 
     logger.fdebug("link given by: %s" % nzbprov)
+
+    # Interactive Search may still take it: that is somebody's own choice.
+    if not comicinfo[0].get("manual_grab") and grabs.was_stopped(journal_issueid, tmpprov, nzbid, nzbname):
+        logger.info("[%s] Skipping %s: its download was stopped under Activity." % (tmpprov, nzbname))
+        return "downloadchk-fail"
 
     if runtime.current().config.FAILED_DOWNLOAD_HANDLING:
         logger.info("nzbid: %s" % nzbid)
@@ -3444,7 +3503,7 @@ def searcher(
                 "year": comicinfo[0]["comyear"],
                 "size": comicinfo[0]["size"],
                 "issues": comicinfo[0]["IssueNumber"],
-                "issueid": comicinfo[0]["IssueID"],
+                "issueid": tmp_issueid,
                 "comicid": comicinfo[0]["ComicID"],
                 "filename": comicinfo[0]["nzbtitle"],
                 "oneoff": comicinfo[0]["oneoff"],
@@ -3692,12 +3751,11 @@ def searcher(
 
     else:
         if runtime.current().use_nzbget:
-            ss = nzbget.NZBGet()
             try:
                 send_to_nzbget, _route_acceptance = handoff.perform_handoff(
                     journal_release_key,
                     "nzbget",
-                    lambda: ss.sender(nzbpath),
+                    lambda: nzbget.submit(nzbpath),
                     payload=journal_payload,
                     issueid=journal_issueid,
                     provider=tmpprov,
@@ -3713,7 +3771,7 @@ def searcher(
                     if IssueID is not None:
                         send_to_nzbget["issueid"] = IssueID
                     else:
-                        send_to_nzbget["issueid"] = "S" + IssueArcID
+                        send_to_nzbget["issueid"] = IssueArcID
                     send_to_nzbget["apicall"] = True
                     send_to_nzbget["download_info"] = {"provider": nzbprov, "id": nzbid}
                     send_to_nzbget["journal_release_key"] = journal_release_key
@@ -3782,7 +3840,7 @@ def searcher(
                 if IssueID is not None:
                     sendtosab["issueid"] = IssueID
                 else:
-                    sendtosab["issueid"] = "S" + IssueArcID
+                    sendtosab["issueid"] = IssueArcID
                 sendtosab["apicall"] = True
                 sendtosab["download_info"] = {"provider": nzbprov, "id": nzbid}
                 sendtosab["journal_release_key"] = journal_release_key
@@ -3898,7 +3956,8 @@ def searcher(
 
 def notify_snatch(sent_to, comicname, comyear, IssueNumber, nzbprov, pack):
     """Tell the enabled notifiers about a grab. The search worker does not wait for them."""
-    notifiers.send_later(_send_snatch, sent_to, comicname, comyear, IssueNumber, nzbprov, pack)
+    values = (sent_to, comicname, comyear, IssueNumber, nzbprov, pack)
+    notifiers.send_later(_send_snatch, *values, keep=("grab", values))
 
 
 def _send_snatch(sent_to, comicname, comyear, IssueNumber, nzbprov, pack):
@@ -3918,77 +3977,94 @@ def _send_snatch(sent_to, comicname, comyear, IssueNumber, nzbprov, pack):
 
     if runtime.current().config.PROWL_ENABLED and runtime.current().config.PROWL_ONSNATCH:
         logger.info("Sending Prowl notification")
-        prowl = notifiers.PROWL()
-        prowl.notify(snatched_name, "Download started using %s" % sent_to)
+        notifiers.attempt(
+            "Prowl", lambda: notifiers.PROWL().notify(snatched_name, "Download started using %s" % sent_to)
+        )
     if runtime.current().config.PUSHOVER_ENABLED and runtime.current().config.PUSHOVER_ONSNATCH:
         logger.info("Sending Pushover notification")
-        pushover = notifiers.PUSHOVER()
-        pushover.notify(snline, snatched_nzb=snatched_name, prov=nzbprov, sent_to=sent_to)
+        notifiers.attempt(
+            "Pushover",
+            lambda: notifiers.PUSHOVER().notify(snline, snatched_nzb=snatched_name, prov=nzbprov, sent_to=sent_to),
+        )
     if runtime.current().config.BOXCAR_ENABLED and runtime.current().config.BOXCAR_ONSNATCH:
         logger.info("Sending Boxcar notification")
-        boxcar = notifiers.BOXCAR()
-        boxcar.notify(snatched_nzb=snatched_name, sent_to=sent_to, snline=snline)
+        notifiers.attempt(
+            "Boxcar", lambda: notifiers.BOXCAR().notify(snatched_nzb=snatched_name, sent_to=sent_to, snline=snline)
+        )
     if runtime.current().config.PUSHBULLET_ENABLED and runtime.current().config.PUSHBULLET_ONSNATCH:
         logger.info("Sending Pushbullet notification")
-        pushbullet = notifiers.PUSHBULLET()
-        pushbullet.notify(
-            snline=snline,
-            snatched=snatched_name,
-            sent_to=sent_to,
-            prov=nzbprov,
-            method="POST",
+        notifiers.attempt(
+            "Pushbullet",
+            lambda: notifiers.PUSHBULLET().notify(
+                snline=snline,
+                snatched=snatched_name,
+                sent_to=sent_to,
+                prov=nzbprov,
+                method="POST",
+            ),
         )
     if runtime.current().config.TELEGRAM_ENABLED and runtime.current().config.TELEGRAM_ONSNATCH:
         logger.info("Sending Telegram notification")
-        telegram = notifiers.TELEGRAM()
-        telegram.notify("%s - %s - Comicarr %s" % (snline, snatched_name, sent_to))
+        notifiers.attempt(
+            "Telegram", lambda: notifiers.TELEGRAM().notify("%s - %s - Comicarr %s" % (snline, snatched_name, sent_to))
+        )
     if runtime.current().config.SLACK_ENABLED and runtime.current().config.SLACK_ONSNATCH:
         logger.info("Sending Slack notification")
-        slack = notifiers.SLACK()
-        slack.notify(
-            "Snatched",
-            snline,
-            snatched_nzb=snatched_name,
-            sent_to=sent_to,
-            prov=nzbprov,
+        notifiers.attempt(
+            "Slack",
+            lambda: notifiers.SLACK().notify(
+                "Snatched",
+                snline,
+                snatched_nzb=snatched_name,
+                sent_to=sent_to,
+                prov=nzbprov,
+            ),
         )
     if runtime.current().config.DISCORD_ENABLED and runtime.current().config.DISCORD_ONSNATCH:
         logger.info("Sending Discord notification")
-        discord = notifiers.DISCORD()
-        discord.notify(
-            "Snatched",
-            snline,
-            snatched_nzb=snatched_name,
-            sent_to=sent_to,
-            prov=nzbprov,
+        notifiers.attempt(
+            "Discord",
+            lambda: notifiers.DISCORD().notify(
+                "Snatched",
+                snline,
+                snatched_nzb=snatched_name,
+                sent_to=sent_to,
+                prov=nzbprov,
+            ),
         )
     if runtime.current().config.EMAIL_ENABLED and runtime.current().config.EMAIL_ONGRAB:
         logger.info("Sending email notification")
-        email = notifiers.EMAIL()
-        email.notify(
-            snline + " - " + snatched_name,
-            "Comicarr notification - Snatch",
-            module="[SEARCH]",
+        notifiers.attempt(
+            "Email",
+            lambda: notifiers.EMAIL().notify(
+                snline + " - " + snatched_name,
+                "Comicarr notification - Snatch",
+                module="[SEARCH]",
+            ),
         )
     if runtime.current().config.GOTIFY_ENABLED and runtime.current().config.GOTIFY_ONSNATCH:
         logger.info("Sending Gotify notification")
-        gotify = notifiers.GOTIFY()
-        gotify.notify(
-            "Snatched",
-            snline,
-            snatched_nzb=snatched_name,
-            sent_to=sent_to,
-            prov=nzbprov,
+        notifiers.attempt(
+            "Gotify",
+            lambda: notifiers.GOTIFY().notify(
+                "Snatched",
+                snline,
+                snatched_nzb=snatched_name,
+                sent_to=sent_to,
+                prov=nzbprov,
+            ),
         )
     if runtime.current().config.MATRIX_ENABLED and runtime.current().config.MATRIX_ONSNATCH:
         logger.info("Sending Matrix notification")
-        matrix = notifiers.MATRIX()
-        matrix.notify(
-            "Snatched",
-            snline,
-            snatched_nzb=snatched_name,
-            sent_to=sent_to,
-            prov=nzbprov,
+        notifiers.attempt(
+            "Matrix",
+            lambda: notifiers.MATRIX().notify(
+                "Snatched",
+                snline,
+                snatched_nzb=snatched_name,
+                sent_to=sent_to,
+                prov=nzbprov,
+            ),
         )
 
     return

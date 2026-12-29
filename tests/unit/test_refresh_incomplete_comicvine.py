@@ -17,6 +17,8 @@ client, the add and the refresh are the real ones.
 
 import queue
 import re
+import sqlite3
+import threading
 from collections import defaultdict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -29,6 +31,7 @@ from sqlalchemy.exc import OperationalError
 from comicarr.app.core import db, runtime
 from comicarr.app.core.tables import annuals, comics, issues, metadata
 from comicarr.app.metadata import service as metadata_service
+from comicarr.app.metadata.cv_cache import CVCache
 from comicarr.app.series import comic_add, folder_rescan, watchlist_refresh
 from comicarr.app.series import service as series_service
 from tests.query_count import count_statements
@@ -111,6 +114,18 @@ class _ComicVine:
         return self._answer(count, page)
 
 
+def _run_worker():
+    """Refresh the series as its queue does."""
+    maintenance = SimpleNamespace(
+        lease=lambda *_a, **_k: nullcontext(SimpleNamespace()), assert_lease_current=lambda _lease: None
+    )
+    commands = queue.Queue()
+    commands.put({"comicid": SERIES, "comicname": "Harbor Lights", "seriesyear": "2004"})
+    monitor = threading.Thread(target=lambda: (commands.join(), commands.put("exit")), daemon=True)
+    monitor.start()
+    watchlist_refresh.run_refresh_queue(commands, maintenance=maintenance)
+
+
 @pytest.fixture
 def library(monkeypatch, tmp_path):
     engine = create_engine("sqlite:///%s" % (tmp_path / "comicarr.db"))
@@ -133,7 +148,13 @@ def library(monkeypatch, tmp_path):
         SETDEFAULTVOLUME=False,
         CACHE_DIR=str(tmp_path / "cache"),
         PROBLEM_DATES=[],
+        CV_CACHE_ENABLED=True,
+        CV_CACHE_TTL_METADATA=604800,
+        CV_CACHE_TTL_SEARCH=86400,
     )
+    monkeypatch.setattr(watchlist_refresh, "REFRESH_GAP", 0)
+    monkeypatch.setattr(watchlist_refresh, "LIMIT_WAIT", 0)
+    monkeypatch.setattr(context, "cv_limit_reached_at", None)
     monkeypatch.setattr(context, "config", config)
     monkeypatch.setattr(context, "import_lock", False)
     monkeypatch.setattr(context, "cv_url", "https://cv.example/api/")
@@ -217,7 +238,7 @@ def library(monkeypatch, tmp_path):
         set_series=set_series,
         series_row=series_row,
         add_annuals=add_annuals,
-        refresh=lambda: watchlist_refresh.refresh_series_list([SERIES], calledfrom="refresh"),
+        refresh=_run_worker,
     )
 
 
@@ -387,7 +408,7 @@ def test_a_new_series_cut_short_can_be_added_again(library):
 
     result = comic_add.add_comic(SERIES)
 
-    assert result == {"status": "incomplete"}
+    assert result == {"status": "incomplete", "reported": True}
     assert library.statuses() == {}
     assert library.series_row()["Status"] == "Active", "Add missing series waits for Loading to clear"
     assert library.series_row()["ComicName"].startswith("Fetch failed"), "the marker that lets it be added again"
@@ -440,7 +461,7 @@ def test_an_announced_add_that_is_cut_short_still_says_it_failed(library):
     _forget_series(library)
     library.comicvine.fail = {"issues:%s:200" % SERIES: ConnectionError("dropped")}
 
-    assert comic_add.add_comic(SERIES, announce=True) == {"status": "incomplete"}
+    assert comic_add.add_comic(SERIES, announce=True) == {"status": "incomplete", "reported": True}
 
     assert _adds_narrated(library) == [("add", "started"), ("add", "failed")]
     assert library.series_row()["ComicName"].startswith("Fetch failed")
@@ -478,7 +499,7 @@ def test_what_is_changed_on_the_open_page_outlasts_the_add(library, monkeypatch,
 
     result = comic_add.add_comic(SERIES, announce=True)
 
-    assert result == {"status": "incomplete" if cut_short else "complete"}
+    assert result["status"] == ("incomplete" if cut_short else "complete")
     row = library.series_row()
     assert {column: row[column] for column in changed} == changed
 
@@ -581,3 +602,76 @@ def test_the_refresh_worker_reports_an_unexpected_error_with_its_traceback(libra
     assert SERIES in message
     assert "in broken_refresh" in message
     assert library.emit.call_args.args[:3] == ("refresh", "failed", SERIES)
+
+
+def test_a_refresh_finds_new_issues_while_old_answers_are_cached(library, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime.current(), "cv_cache", CVCache(str(tmp_path / "cv_cache.db")))
+    library.refresh()
+    library.comicvine.volumes[SERIES] = ("Harbor Lights", 253)
+    with sqlite3.connect(tmp_path / "cv_cache.db") as cache:
+        cache.execute("UPDATE cv_metadata_cache SET cached_at = cached_at - 60")
+    library.comicvine.requests.clear()
+
+    library.refresh()
+
+    assert sum(library.statuses().values()) == 253
+    assert len(set(library.comicvine.requests)) == len(library.comicvine.requests), "nothing is asked twice"
+
+
+def test_a_reread_by_the_pull_list_uses_recent_answers_only(library, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime.current(), "cv_cache", CVCache(str(tmp_path / "cv_cache.db")))
+    watchlist_refresh.refresh_series_list([SERIES])
+    library.comicvine.volumes[SERIES] = ("Harbor Lights", 253)
+
+    watchlist_refresh.refresh_series_list([SERIES])
+    assert sum(library.statuses().values()) == 250
+
+    with sqlite3.connect(tmp_path / "cv_cache.db") as cache:
+        cache.execute("UPDATE cv_metadata_cache SET cached_at = cached_at - 3700")
+    watchlist_refresh.refresh_series_list([SERIES])
+    assert sum(library.statuses().values()) == 253
+
+
+def _run_with_ledger(answers, library):
+    """One queued refresh whose series request gets ``answers`` in turn. Returns the item's states."""
+    states = []
+
+    class Ledger:
+        def get_item(self, *_key):
+            return {"state": "accepted"}
+
+        def claim_item(self, *_key):
+            library.comicvine.fail = {"volume:%s" % SERIES: answers.pop(0)} if answers else {}
+            return True
+
+        def record_requeue(self, *_key, reason):
+            states.append(reason)
+
+        def record_outcome(self, _run, _type, _id, outcome, reason=None):
+            states.append(outcome.value)
+
+    maintenance = SimpleNamespace(
+        lease=lambda *_a, **_k: nullcontext(SimpleNamespace()), assert_lease_current=lambda _lease: None
+    )
+    commands = queue.Queue()
+    commands.put({"comicid": SERIES, "comicname": "Harbor Lights", "seriesyear": "2004", "run_id": "run"})
+    threading.Thread(target=lambda: (commands.join(), commands.put("exit")), daemon=True).start()
+    watchlist_refresh.run_refresh_queue(commands, ledger=Ledger(), maintenance=maintenance)
+    return states
+
+
+def test_a_refresh_waits_for_comicvines_hourly_limit(library):
+    assert _run_with_ledger([RATE_LIMITED, RATE_LIMITED], library) == ["comicvine_limit"] * 2 + ["succeeded"]
+    assert [call.args[:2] for call in library.emit.call_args_list] == [("refresh", "succeeded")]
+
+
+def test_a_refresh_that_never_gets_an_answer_is_recorded_as_failed(library):
+    tries = watchlist_refresh.LIMIT_TRIES
+    states = _run_with_ledger([RATE_LIMITED] * tries, library)
+
+    assert states == ["comicvine_limit"] * (tries - 1) + ["failed"]
+    assert [call.args[:2] for call in library.emit.call_args_list] == [("refresh", "failed")]
+
+
+def test_a_refresh_comicvine_drops_is_recorded_as_failed_at_once(library):
+    assert _run_with_ledger([ConnectionError("dropped")], library) == ["failed"]

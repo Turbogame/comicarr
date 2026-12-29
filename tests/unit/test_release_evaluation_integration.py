@@ -472,8 +472,17 @@ def test_common_release_name_shapes_match_the_plain_form(title):
     assert _reason(title, "Scarlet Witch", "8", "2025", "2024", "v4") == "accepted.issue"
 
 
-def test_html_entity_in_a_release_name_is_decoded():
-    title = "Deadpool &amp; Wolverine 001 (2024)"
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Deadpool &amp; Wolverine 001 (2024)",
+        "Deadpool &amp;amp; Wolverine 001 (2024)",
+        "Deadpool amp; Wolverine 001 (2024)",
+        "Deadpool.amp;.Wolverine.001.2024",
+    ],
+)
+def test_html_entity_in_a_release_name_is_decoded(title):
+    """#1901: some indexers lose the "&" of the entity."""
     assert _reason(title, "Deadpool & Wolverine", "1", "2024", "2024", None) == "accepted.issue"
 
 
@@ -522,6 +531,39 @@ def test_a_collected_edition_v1_is_a_book_number_and_keeps_its_year_free():
     title = "Example Series v01 (2022) (Digital) (TPB)"
     verdict = EvaluationSession().evaluate([entry(title=title, filename=title)], info(**values)).evaluations[0].verdict
     assert verdict["reason_code"] != "rejected.year_mismatch"
+
+
+@pytest.mark.parametrize("version", [None, "v1", "v2"])
+@pytest.mark.parametrize(
+    "title,accepted",
+    [
+        ("Example Tales (2024)", True),
+        ("Example Tales (1994)", False),
+        ("Example Tales v1 (2024)", True),
+        ("Example Tales v1 (1994)", False),
+        ("Example Tales TPB (2024)", True),
+        ("Example Tales TPB (1994)", False),
+        # A digital edition can come out later.
+        ("Example Tales v01 (2025) (Digital)", True),
+    ],
+)
+def test_a_collected_edition_from_before_the_series_is_another_book(title, accepted, version):
+    """#1812"""
+    values = {
+        "ComicName": "Example Tales",
+        "ComicVersion": version,
+        "booktype": "TPB",
+        "UseFuzzy": None,
+        "chktpb": 1,
+        "cmloopit": 1,
+        "IssueNumber": "1",
+        "findcomiciss": "1",
+        "intIss": 1000,
+        "ComicYear": "2024",
+        "SeriesYear": "2024",
+    }
+    verdict = EvaluationSession().evaluate([entry(title=title, filename=title)], info(**values)).evaluations[0].verdict
+    assert verdict["accepted"] is accepted, verdict
 
 
 @pytest.mark.parametrize(

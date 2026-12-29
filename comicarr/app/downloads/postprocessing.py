@@ -284,12 +284,15 @@ def _reopen_import(item, key):
     claimed row that recovery continues.
     """
     fields = {"issueid": item.get("issueid"), "provider": item.get("provider")}
+    narrated = []
     with db.get_engine().begin() as conn:
         journal.stamp_resolution(key, journal.STATUS_IMPORTED, conn=conn)
         journal.record_transition(key, journal.RESERVED, conn=conn, **fields)
-        return journal.record_transition(
-            key, journal.POST_PROCESSING, payload=_claim_payload(item), conn=conn, **fields
+        won = journal.record_transition(
+            key, journal.POST_PROCESSING, payload=_claim_payload(item), conn=conn, _activity_sink=narrated, **fields
         )
+    journal.publish_committed(narrated)
+    return won
 
 
 def _quarantine(item, reason, release_key=None):
@@ -358,6 +361,24 @@ def _legacy_stop_result(value):
     return isinstance(first, dict) and first.get("mode") == "stop"
 
 
+def _found_no_issue(value):
+    first = value[0] if isinstance(value, (list, tuple)) and value else value
+    return isinstance(first, dict) and first.get("unmatched") is True
+
+
+def _spent_result(payload):
+    """The result of a re-drive that ``_claim_recovery`` refused."""
+    unmatched = (payload or {}).get("unmatched")
+    reason = "no_matching_issue" if unmatched else "recovery_attempts_exhausted"
+    return PostProcessResult(
+        "failed",
+        detail=reason if unmatched else "%s:post_processing" % reason,
+        action="post_processing-manual-review",
+        outcome=FAILED,
+        fail_reason=reason,
+    )
+
+
 def _claim_recovery(release_key, item, payload):
     """Count one restart re-drive, or quarantine once the bound is spent."""
     # Lazy: helpers -> downloads.service -> this module, so a module-level
@@ -366,7 +387,10 @@ def _claim_recovery(release_key, item, payload):
 
     recovered = recovery_attempts(payload)
     if recovered >= MAX_RECOVERY_ATTEMPTS:
-        _quarantine(item, "recovery_attempts_exhausted:post_processing", release_key)
+        if (payload or {}).get("unmatched"):
+            _quarantine(item, "no_matching_issue", release_key)
+        else:
+            _quarantine(item, "recovery_attempts_exhausted:post_processing", release_key)
         return False
     next_payload = dict(payload or {})
     next_payload["recovery_count"] = recovered + 1
@@ -403,6 +427,7 @@ def _note_unfinished_claim(release_key, value):
     payload = journal.load_payload(row.get("payload_json")) or {}
     if _legacy_stop_result(value):
         payload["fail_detail"] = STOPPED_DETAIL
+        payload["unmatched"] = _found_no_issue(value)
     else:
         payload.setdefault("fail_detail", "postprocess_unfinished")
     journal.record_transition(release_key, journal.POST_PROCESSING, payload=payload)
@@ -489,14 +514,9 @@ def run(request):
             row = journal.read_one(key) if key else None
             if not is_stalled_stop(row):
                 return PostProcessResult("duplicate", outcome=NOTHING)
-            if not _claim_recovery(key, item, journal.load_payload(row.get("payload_json"))):
-                return PostProcessResult(
-                    "failed",
-                    detail="recovery_attempts_exhausted:post_processing",
-                    action="post_processing-manual-review",
-                    outcome=FAILED,
-                    fail_reason="recovery_attempts_exhausted",
-                )
+            stopped = journal.load_payload(row.get("payload_json"))
+            if not _claim_recovery(key, item, stopped):
+                return _spent_result(stopped)
         item["journal_release_key"] = key
         step = "process"
         execution = _execute(item)
@@ -620,13 +640,7 @@ def recover(release_key):
                 fail_reason="invalid_recovered_postprocess_command",
             )
         if not _claim_recovery(release_key, item, payload):
-            return PostProcessResult(
-                "failed",
-                detail="recovery_attempts_exhausted:post_processing",
-                action="post_processing-manual-review",
-                outcome=FAILED,
-                fail_reason="recovery_attempts_exhausted",
-            )
+            return _spent_result(payload)
         if budget is not None:
             budget["count"] += 1
         execution = _execute(item)

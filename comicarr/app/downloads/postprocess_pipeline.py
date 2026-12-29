@@ -20,7 +20,7 @@ import subprocess
 import sys
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import and_, or_, select, update
@@ -41,7 +41,8 @@ from comicarr.app.downloads import journal
 from comicarr.app.downloads import service as downloads_service
 from comicarr.app.downloads.pp_commands import safe_walk
 from comicarr.app.manga.acquisition import comicvine_volume_number
-from comicarr.app.manga.ledger import is_volume_target, normalize_volume_number
+from comicarr.app.manga.ledger import is_volume_target, normalize_volume_number, volume_id
+from comicarr.app.notifications.service import COMPLETION_PREFIX, attempt
 from comicarr.app.storyarcs import service as storyarcs_service
 
 
@@ -214,6 +215,7 @@ class PostProcessJournalStage:
         issue_arc_id: str | None = None,
         payload: dict[str, Any] | None = None,
         conn=None,
+        activity_sink: list | None = None,
     ) -> PostProcessTransitionResult:
         release_key = None
         try:
@@ -233,6 +235,7 @@ class PostProcessJournalStage:
                 stage,
                 payload=payload,
                 conn=conn,
+                _activity_sink=activity_sink,
                 issueid=issue_id if issue_id is not None else context.issue_id,
             )
             self._log.fdebug(f"{context.log_module} [JOURNAL] {stage} for {release_key}")
@@ -561,7 +564,7 @@ def _completion_lines(item: PostProcessNotification) -> tuple[str, str]:
     if number is not None:
         parts.append(number)
     prline = " ".join(parts)
-    return prline, "Comicarr has downloaded and post-processed: " + prline
+    return prline, COMPLETION_PREFIX + prline
 
 
 class PostProcessNotifyStage:
@@ -591,12 +594,21 @@ class PostProcessNotifyStage:
         config = self._config
         if config is None:
             config = runtime.current().config
-        cover = self._cover(item, config)
-        if self._notifiers.crowded():
-            # Do not pile up full-size pages in memory: make the small picture now.
-            cover = self._picture(cover)
-        self._notifiers.send_later(self._deliver, item, config, cover)
+        if self._notifiers.full():
+            # Not even small pictures: read the cover when the message goes out.
+            cover = self._cover_later(item, config)
+        else:
+            cover = self._cover(item, config)
+            if self._notifiers.crowded():
+                # Do not pile up full-size pages in memory: make the small picture now.
+                cover = self._picture(cover)
+        self._notifiers.send_later(self._deliver, item, config, cover, keep=("import", [asdict(item)]))
         return True
+
+    def send_kept(self, item):
+        """Send a message the last run left. Its cover comes from the library file, if that is still there."""
+        config = runtime.current().config
+        self._deliver(item, config, self._cover_later(item, config))
 
     def _deliver(self, item, config, cover):
         try:
@@ -620,6 +632,9 @@ class PostProcessNotifyStage:
             self._log.info("[WARNING] Could not extract image from download in order to send notification")
             return None
 
+    def _cover_later(self, item, config):
+        return lambda: self._picture(self._cover(item, config))
+
     def _picture(self, cover):
         if not callable(cover):
             return cover
@@ -638,40 +653,57 @@ class PostProcessNotifyStage:
             number = "#%s" % number
         title = "Download and Postprocessing completed"
         if config.PROWL_ENABLED:
-            n.PROWL().notify(prline, title, module=module)
+            attempt("Prowl", lambda: n.PROWL().notify(prline, title, module=module))
         if config.PUSHOVER_ENABLED:
-            n.PUSHOVER().notify(prline, prline2, module=module, imageFile=image)
+            attempt("Pushover", lambda: n.PUSHOVER().notify(prline, prline2, module=module, imageFile=image))
         if config.BOXCAR_ENABLED:
-            n.BOXCAR().notify(prline=prline, prline2=prline2, module=module)
+            attempt("Boxcar", lambda: n.BOXCAR().notify(prline=prline, prline2=prline2, module=module))
         if config.PUSHBULLET_ENABLED:
-            n.PUSHBULLET().notify(prline=prline, prline2=prline2, module=module)
+            attempt("Pushbullet", lambda: n.PUSHBULLET().notify(prline=prline, prline2=prline2, module=module))
         if config.TELEGRAM_ENABLED:
-            n.TELEGRAM().notify(prline2, image)
+            attempt("Telegram", lambda: n.TELEGRAM().notify(prline2, image))
         if config.SLACK_ENABLED:
-            n.SLACK().notify(title, prline2, module=module)
+            attempt("Slack", lambda: n.SLACK().notify(title, prline2, module=module))
         if config.MATTERMOST_ENABLED:
-            n.MATTERMOST().notify(
-                "Downloading and Postprocessing completed",
-                prline2,
-                metadata={"series": item.series, "issue": number, "year": item.issue_year},
-                imageFile=image,
-                module=module,
+            attempt(
+                "Mattermost",
+                lambda: n.MATTERMOST().notify(
+                    "Downloading and Postprocessing completed",
+                    prline2,
+                    metadata={"series": item.series, "issue": number, "year": item.issue_year},
+                    imageFile=image,
+                    module=module,
+                ),
             )
         if config.DISCORD_ENABLED:
-            n.DISCORD().notify(title, prline2, module=module, imageFile=image)
+            attempt("Discord", lambda: n.DISCORD().notify(title, prline2, module=module, imageFile=image))
         if config.EMAIL_ENABLED and config.EMAIL_ONPOST:
             self._log.info("Sending email notification")
-            n.EMAIL().notify(prline2, "Comicarr notification - Processed", module=module)
+            attempt("Email", lambda: n.EMAIL().notify(prline2, "Comicarr notification - Processed", module=module))
         if config.GOTIFY_ENABLED:
-            n.GOTIFY().notify(
-                title,
-                prline2,
-                module=module,
-                imageFile=image,
-                metadata={"series": item.series, "issue": number, "year": item.issue_year, "issueid": item.issue_id},
+            attempt(
+                "Gotify",
+                lambda: n.GOTIFY().notify(
+                    title,
+                    prline2,
+                    module=module,
+                    imageFile=image,
+                    metadata={
+                        "series": item.series,
+                        "issue": number,
+                        "year": item.issue_year,
+                        "issueid": item.issue_id,
+                    },
+                ),
             )
         if config.MATRIX_ENABLED:
-            n.MATRIX().notify(title, prline2, module=module)
+            attempt("Matrix", lambda: n.MATRIX().notify(title, prline2, module=module))
+
+
+def send_kept_import(item):
+    from comicarr.app.library import getimage
+
+    PostProcessNotifyStage(read_cover=getimage.read_cover).send_kept(PostProcessNotification(**item))
 
 
 # ---------------------------------------------------------------------------
@@ -758,6 +790,8 @@ class PostProcessRun:
     unread: frozenset = frozenset()
     # The grabbed issue, while this run still has to import it along with others.
     closes_with: str | None = None
+    # The download was scanned, and nothing in it fits an issue of the library.
+    unmatched: bool = False
 
     def narrate(self, message):
         self.log += message + "\n"
@@ -2165,8 +2199,20 @@ def _same_book(left, right):
     return filecmp.cmp(left, right, shallow=False)
 
 
-def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
-    """Post-process a downloaded manga release for ``run.context.comic_id``.
+def _is_same_place(left, right):
+    """Whether two paths name one file of one folder, also when that folder is mounted twice.
+
+    ``right`` need not exist. Two hard links are two places.
+    """
+    if os.path.realpath(left) == os.path.realpath(right):
+        return True
+    return os.path.basename(left) == os.path.basename(right) and is_same_file(
+        os.path.dirname(left), os.path.dirname(right)
+    )
+
+
+def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps, only: str | None = None):
+    """Post-process a downloaded manga release for ``run.context.comic_id``, or ``only`` one file of its folder.
 
     Routes the files to the series folder under the manga destination,
     matches each to a chapter or volume through the manga filename parser,
@@ -2195,10 +2241,13 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
             return run.finish("stop")
 
     manga_files = []
-    for root, _dirs, files in safe_walk(nzb_dir):
-        for f in files:
-            if any(f.lower().endswith(ext) for ext in run.extensions):
-                manga_files.append(os.path.join(root, f))
+    if only is not None:
+        manga_files.append(only)
+    else:
+        for root, _dirs, files in safe_walk(nzb_dir):
+            for f in files:
+                if any(f.lower().endswith(ext) for ext in run.extensions):
+                    manga_files.append(os.path.join(root, f))
 
     manga_files.sort()
 
@@ -2348,7 +2397,7 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
                 wanted = os.path.join(series_folder, _manga_library_name(comicnzb, series_issues, filename, **number))
         try:
             # A file imported from its own place in the library is replaced, by itself with new tags.
-            if rename_files and os.path.realpath(pre_tag_path) != os.path.realpath(dst):
+            if rename_files and not _is_same_place(pre_tag_path, dst):
                 names = [os.path.basename(wanted), filename, *(_another_name(filename, n) for n in range(1, 100))]
                 dst, placed = place_under_free_name(filepath, series_folder, names, same_book=_same_book)
                 filename = os.path.basename(dst)
@@ -2371,12 +2420,11 @@ def process_manga_download(run: PostProcessRun, deps: PostProcessItemDeps):
         # which works on the whole folder and would take files this run has
         # not placed yet. Skipped when tagging produced no new path, and when
         # the series folder is the download folder and tagging kept the name:
-        # the file at pre_tag_path is then the one just placed. realpath rather
-        # than samefile, because dst need not exist here.
+        # the file at pre_tag_path is then the one just placed.
         if (
             filepath != pre_tag_path
             and getattr(runtime.current().config, "FILE_OPTS", None) == "move"
-            and os.path.realpath(pre_tag_path) != os.path.realpath(dst)
+            and not _is_same_place(pre_tag_path, dst)
             and os.path.isfile(pre_tag_path)
         ):
             try:
@@ -2619,6 +2667,21 @@ def _damaged_since_it_passed(run, path):
     return True
 
 
+def _import_scanned_volume(run, deps, volume):
+    """Import one manga volume file a folder scan found, unless the library has that volume."""
+    identity = volume_id(volume.comic_id, volume.number)
+    series = db.select_one(select(comics).where(comics.c.ComicID == volume.comic_id))
+    if series is None or _manga_target_in_library(series, identity):
+        logger.fdebug("%s Volume %s of %s is in the library already" % (run.module, volume.number, volume.comic_id))
+        return
+    if not os.path.isfile(volume.path) or _damaged_since_it_passed(run, volume.path):
+        return
+    context = replace(run.context, issue_id=identity, issue_arc_id=None, comic_id=volume.comic_id)
+    own = replace(run, context=context, log="", messages=[])
+    process_manga_download(own, deps, only=volume.path)
+    run.messages.extend(own.messages)
+
+
 def process_folder_matches(run: PostProcessRun, deps: PostProcessItemDeps, matches):
     """Place what a folder scan matched, in the order the legacy rules did.
 
@@ -2645,8 +2708,13 @@ def process_folder_matches(run: PostProcessRun, deps: PostProcessItemDeps, match
             continue
         logger.info("[PPINFO-POST-PROCESSING-ATTEMPT] %s" % pp)
         process_snatched_match(run, deps, tinfo=pp)
+    for volume in matches.volumes:
+        _import_scanned_volume(run, deps, volume)
+    if matches.volumes and not (library or arc_only):
+        return
     if run.nzb_name != "Manual Run" and not (library or arc_only or matches.snatched):
         logger.info("%s No matches for %s ... exiting." % (run.module, run.nzb_name))
+        run.unmatched = True
     dispatch_library_matches(run, deps, library, arc_only)
 
 
@@ -3011,7 +3079,7 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
         if len(manual_list) == 0 and len(manual_arclist) == 0:
             if run.nzb_name == "Manual Run":
                 logger.info("%s No matches for Manual Run ... exiting." % module)
-            return run.finish("stop")
+            return run.finish("stop", unmatched=run.unmatched)
         elif len(manual_arclist) > 0:
             if len(manual_arclist) > 1:
                 logger.info(
@@ -3043,6 +3111,17 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
             dspcname = ml["ComicName"]
             dspcyear = ml["SeriesYear"]
             deps.settle(ml["ComicLocation"])
+            if (
+                run.nzb_name == "Manual Run"
+                and run.context.canonical_release_key is None
+                and runtime.current().stopping.is_set()
+            ):
+                i -= 1
+                logger.info(
+                    "%s Comicarr is stopping: %s matched files stay in the folder for the next scan."
+                    % (module, len(manual_list) - i)
+                )
+                break
 
             dupthis = downloads_service.duplicate_filecheck(ml["ComicLocation"], ComicID=comicid, IssueID=issueid)
             # Before the library's own copy makes way for this one.
@@ -3138,6 +3217,13 @@ def dispatch_library_matches(run: PostProcessRun, deps: PostProcessItemDeps, man
         logger.fdebug("%s %s" % (module, global_line))
 
         return run.finish("stop")
+
+
+def _grabbag_dir():
+    config = runtime.current().config
+    if config.GRABBAG_DIR is None:
+        config.GRABBAG_DIR = os.path.join(config.DESTINATION_DIR, "Grabbag")
+    return config.GRABBAG_DIR
 
 
 def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo=None, manual=None):
@@ -3239,16 +3325,12 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     run.narrate(
                         "One-off mode enabled for Post-Processing. All I'm doing is moving the file untouched into the Grab-bag directory."
                     )
-                    if runtime.current().config.GRABBAG_DIR is None:
-                        runtime.current().config.GRABBAG_DIR = os.path.join(
-                            runtime.current().config.DESTINATION_DIR, "Grabbag"
-                        )
+                    grdst = _grabbag_dir()
                     logger.info(
                         "%s One-off mode enabled for Post-Processing. Will move into Grab-bag directory: %s"
-                        % (module, runtime.current().config.GRABBAG_DIR)
+                        % (module, grdst)
                     )
-                    run.narrate("Grab-Bag Directory set to : %s" % runtime.current().config.GRABBAG_DIR)
-                    grdst = runtime.current().config.GRABBAG_DIR
+                    run.narrate("Grab-Bag Directory set to : %s" % grdst)
 
                 odir = location
 
@@ -3307,6 +3389,9 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     grdst = storyarcs_service.arcformat(
                         arcdata["StoryArc"], storyarcs_service.spantheyears(arcdata["StoryArcID"]), arcpub
                     )
+                    if grdst is None:
+                        # Without a story arc folder the issue goes where other one-off downloads go.
+                        grdst = _grabbag_dir()
 
                     if comicid is None:
                         comicid = arcdata["ComicID"]
@@ -3434,6 +3519,8 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                         dfilename = str(readord) + "-" + dfilename
                     else:
                         dfilename = ofilename
+                    # A direct download's file still carries the id it was grabbed for.
+                    dfilename = re.sub(r"\[__.*?__\]", "", dfilename)
                 grab_dst = os.path.join(grdst, os.path.basename(dfilename))
 
                 run.narrate("Destination Path : %s" % grab_dst)
@@ -3443,7 +3530,11 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     "%s[%s] %s into directory : %s" % (module, runtime.current().config.FILE_OPTS, ofilename, grab_dst)
                 )
 
-                run.journal("post_processing", issue_id=issueid, issue_arc_id=issuearcid)
+                # The arc's own download is recorded under the arc's id, not the issue's.
+                journal_id, anchor_ids = issueid, (issueid,)
+                if sandwich is not None and "S" in sandwich:
+                    journal_id, anchor_ids = issuearcid, ("S" + issuearcid, issuearcid)
+                run.journal("post_processing", issue_id=journal_id, issue_arc_id=issuearcid)
 
                 try:
                     checkspace = disk_space.get_free_space(grdst)
@@ -3457,16 +3548,16 @@ def process_snatched_match(run: PostProcessRun, deps: PostProcessItemDeps, tinfo
                     run.narrate("Failed to %s %s: %s" % (runtime.current().config.FILE_OPTS, grab_src, e))
                     return run.finish("stop")
 
-                run.journal("moved", issue_id=issueid, issue_arc_id=issuearcid)
+                run.journal("moved", issue_id=journal_id, issue_arc_id=issuearcid)
 
                 if any([runtime.current().config.FILE_OPTS == "move", runtime.current().config.FILE_OPTS == "copy"]):
                     run.tidy(tag_folder, True, filename=os.path.basename(orig_filename), placed_path=grab_dst)
 
                 completion = complete(
                     run.context,
-                    issue_id=issueid,
+                    issue_id=journal_id,
                     issue_arc_id=issuearcid,
-                    anchor_ids=(issueid,),
+                    anchor_ids=anchor_ids,
                     database=db,
                 )
 

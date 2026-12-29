@@ -28,6 +28,10 @@ msgstr "-1007356238347 ou -1007356238347:15"
 msgid "· see why"
 msgstr "· ver motivo"
 
+#: src/components/activity/timeline/attentionStage.ts
+msgid "“{verb}” stopped before the end."
+msgstr "“{verb}” parou antes do fim."
+
 #: src/components/import/LibraryScanResults.tsx
 msgid "({count} selected)"
 msgstr "({count} selecionados)"
@@ -594,6 +598,10 @@ msgstr "{deferred, plural, one {# produtor adiado} other {# produtores adiados}}
 #: src/components/dashboard/SetupChecklist.tsx
 msgid "{done} of {length} set up"
 msgstr "{done} de {length} configurados"
+
+#: src/components/activity/timeline/attentionStage.ts
+msgid "{done} of {total} issues done, up to {left} left."
+msgstr "{done} de {total} edições concluídas, restam até {left}."
 
 #: src/hooks/useQueue.ts
 msgid "{done} of {total} issues marked archived"
@@ -1259,10 +1267,6 @@ msgstr "1. Criar"
 #: src/components/settings/SupportBundleSection.tsx
 msgid "2. Inspect"
 msgstr "2. Inspecionar"
-
-#: src/pages/AttentionPage.tsx
-msgid "25 at a time — the rest stay here"
-msgstr "25 por vez — o restante fica aqui"
 
 #: src/components/settings/SupportBundleSection.tsx
 msgid "3. Share"
@@ -3798,6 +3802,10 @@ msgstr "Ativar Slack"
 msgid "Enable Telegram"
 msgstr "Ativar Telegram"
 
+#: src/components/settings/ProwlarrSettings.tsx
+msgid "Enable torrent search"
+msgstr "Ativar pesquisa de torrents"
+
 #: src/components/settings/SearchProviderEditor.tsx
 msgid "Enable Torznab indexer {index}"
 msgstr "Ativar indexador Torznab {index}"
@@ -4641,8 +4649,8 @@ msgid "How often to check RSS feeds (default: 20 min)"
 msgstr "Com que frequência verificar os feeds RSS (padrão: 20 min)"
 
 #: src/components/settings/MediaManagementTab.tsx
-msgid "How often to search for wanted issues (default: 360 min)"
-msgstr "Com que frequência buscar edições procuradas (padrão: 360 min)"
+msgid "How often to search for wanted issues (default: 1440 min)"
+msgstr "Com que frequência buscar edições procuradas (padrão: 1440 min)"
 
 #: src/components/settings/MediaManagementTab.tsx
 msgid "How often to update series metadata from providers, in minutes (default: 1440 = 24 hours)"
@@ -6209,6 +6217,10 @@ msgstr "Sem indexador, então nada pode ser buscado"
 msgid "No indexers configured"
 msgstr "Nenhum indexador configurado"
 
+#: src/components/activity/timeline/sentences.ts
+msgid "no issue in the library matches the downloaded file"
+msgstr "nenhuma edição da biblioteca corresponde ao arquivo baixado"
+
 #: src/components/dashboard/LibraryHighlights.tsx
 msgid "No issues are wanted right now."
 msgstr "Nenhuma edição está sendo procurada agora."
@@ -6593,7 +6605,7 @@ msgstr "Nada aqui ainda"
 
 #: src/pages/SeriesDetailPage.tsx
 msgid "Nothing here yet. If the list does not fill in within a few minutes, refresh the series."
-msgstr ""
+msgstr "Ainda não há nada aqui. Se a lista não for preenchida em alguns minutos, atualize a série."
 
 #: src/components/settings/LogsTab.tsx
 msgid "Nothing in {fileName} yet."
@@ -7056,8 +7068,8 @@ msgid "Post-processing"
 msgstr "Pós-processamento"
 
 #: src/components/activity/timeline/sentences.ts
-msgid "post-processing could not finish after several restarts"
-msgstr "o pós-processamento não pôde terminar após várias reinicializações"
+msgid "post-processing could not finish after several tries"
+msgstr "o pós-processamento não pôde terminar após várias tentativas"
 
 #: src/components/activity/timeline/sentences.ts
 msgid "post-processing failed"
@@ -7190,6 +7202,10 @@ msgstr "Categorias do Prowlarr"
 #: src/components/settings/ProwlarrSettings.tsx
 msgid "Prowlarr URL"
 msgstr "URL do Prowlarr"
+
+#: src/components/settings/ProwlarrSettings.tsx
+msgid "Prowlarr won't be searched. Turn on Enable torrent search or Include Usenet indexers."
+msgstr "O Prowlarr não será consultado. Marque “Ativar pesquisa de torrents” ou “Incluir indexadores Usenet”."
 
 #: src/lib/setupSteps.ts
 msgid "Prowlarr, a Newznab or Torznab indexer, or GetComics."
@@ -8499,6 +8515,10 @@ msgstr "Busque nos provedores que você conectou e adicione séries para começa
 msgid "Search timed out"
 msgstr "A busca expirou"
 
+#: src/components/settings/ProwlarrSettings.tsx
+msgid "Search torrent indexers from Prowlarr and Torznab. Set up downloads under Download clients."
+msgstr "Pesquisa nos indexadores de torrents do Prowlarr e do Torznab. Configure os downloads em “Clientes de download”."
+
 #: src/components/releases/ReleaseReviewSheet.tsx
 msgid "Search unavailable"
 msgstr "Busca indisponível"
@@ -8516,8 +8536,8 @@ msgid "Search your shelf"
 msgstr "Pesquisar na sua estante"
 
 #: src/pages/SearchPage.tsx
-msgid "Searched ComicVine and Metron"
-msgstr "Busca feita no ComicVine e no Metron"
+msgid "Searched ComicVine"
+msgstr "Busca feita no ComicVine"
 
 #: src/components/activity/timeline/sentences.ts
 msgid "Searched for {label}"
@@ -8526,6 +8546,14 @@ msgstr "{label} buscado"
 #: src/pages/SearchPage.tsx
 msgid "Searched MangaDex"
 msgstr "Busca feita no MangaDex"
+
+#: src/pages/SearchPage.tsx
+msgid "Searched Metron"
+msgstr "Busca feita no Metron"
+
+#: src/pages/SearchPage.tsx
+msgid "Searched MyAnimeList"
+msgstr "Busca feita no MyAnimeList"
 
 #: src/components/series/SeriesSearchProviders.tsx
 msgid "Searches for this series try providers from the top down. Untick a provider to skip it for this series only."
@@ -9133,6 +9161,7 @@ msgstr "status"
 msgid "Status"
 msgstr "Status"
 
+#: src/components/activity/attention/StopWantingProgress.tsx
 #: src/pages/ActivityPage.tsx
 msgid "Stop"
 msgstr "Parar"
@@ -9150,6 +9179,7 @@ msgid "Stop response"
 msgstr "Parar resposta"
 
 #: src/components/activity/attention/StopWantingDialog.tsx
+#: src/components/activity/attention/StopWantingProgress.tsx
 #: src/components/activity/timeline/attentionStage.ts
 msgid "Stop wanting"
 msgstr "Deixar de procurar"
@@ -9157,6 +9187,14 @@ msgstr "Deixar de procurar"
 #: src/components/activity/attention/StopWantingDialog.tsx
 msgid "Stop wanting {count} issues?"
 msgstr "Deixar de procurar {count} edições?"
+
+#: src/pages/AttentionPage.tsx
+msgid "Stop wanting takes all of them. Other actions take {cap} at a time and leave the rest here."
+msgstr "“Deixar de procurar” vale para todas. As outras ações pegam {cap} por vez e deixam o restante aqui."
+
+#: src/components/activity/attention/StopWantingProgress.tsx
+msgid "Stop wanting: {done} of {total} issues done. You can leave this page, but keep this tab open."
+msgstr "Deixar de procurar: {done} de {total} edições concluídas. Você pode sair desta página, mas mantenha esta aba aberta."
 
 #: src/components/activity/timeline/sentences.ts
 msgid "Stopped downloading {label}"
@@ -9836,10 +9874,6 @@ msgstr "o monitor de torrents encontrou um erro inesperado neste download"
 msgid "Torrent results come from a provider named Prowlarr. You can remove the separate Torznab indexers you copied from it."
 msgstr "Os resultados de torrent vêm de um provedor chamado Prowlarr. Você pode remover os indexadores Torznab separados que copiou dele."
 
-#: src/components/settings/ProwlarrSettings.tsx
-msgid "Torrent search is off and Usenet indexers are not included, so Prowlarr won't be searched. Turn on Include Usenet indexers, or set enable_torrent_search under [Torrents] in the config file shown in the Settings header."
-msgstr "A busca de torrents está desativada e os indexadores Usenet não estão incluídos, então o Prowlarr não será consultado. Ative Incluir indexadores Usenet ou defina enable_torrent_search em [Torrents] no arquivo de configuração mostrado no cabeçalho de Configurações."
-
 #: src/components/settings/SearchProviderEditor.tsx
 msgid "Torznab category IDs, comma-separated. Use the IDs your indexer documents for comics."
 msgstr "IDs de categoria Torznab, separados por vírgula. Use os IDs que seu indexador documenta para HQs."
@@ -10471,9 +10505,17 @@ msgstr "Procurar {COMIC} {label}"
 msgid "Want {rowLabel}"
 msgstr "Procurar {rowLabel}"
 
+#: src/components/series/MangaVolumes.tsx
+msgid "Want again"
+msgstr "Procurar novamente"
+
 #: src/components/storyarcs/ArcHeader.tsx
 msgid "Want all"
 msgstr "Procurar todos"
+
+#: src/components/series/MangaVolumes.tsx
+msgid "Want volume {number} again"
+msgstr "Procurar o volume {number} novamente"
 
 #: src/lib/releaseState.ts
 msgid "wanted"
@@ -10689,6 +10731,10 @@ msgstr "Ontem"
 #: src/pages/SettingsPage.tsx
 msgid "You"
 msgstr "Você"
+
+#: src/components/activity/attention/StopWantingDialog.tsx
+msgid "You can leave this page while it runs, but keep this tab open until it is done."
+msgstr "Você pode sair desta página enquanto isso, mas mantenha esta aba aberta até terminar."
 
 #: src/components/activity/timeline/sentences.ts
 msgid "you ignored this"

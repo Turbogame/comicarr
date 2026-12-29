@@ -19,6 +19,7 @@ Moved from ``comicarr/importer.py`` (#1464). ``queue_series_adds`` was
 import collections
 import contextlib
 import datetime
+import os
 import re
 import threading
 import time
@@ -27,8 +28,12 @@ from collections.abc import Mapping
 
 from sqlalchemy import select
 
-from comicarr.app.core import db, logger, runtime
+from comicarr.app.core import db, logger, pacing, runtime
 from comicarr.app.core.tables import comics
+from comicarr.app.core.workers import start_background_thread
+from comicarr.app.metadata import cv
+from comicarr.app.metadata.cv_shared import SharedReads
+from comicarr.app.search import mb
 from comicarr.app.series import comic_add, watchlist_refresh
 from comicarr.app.series.add_activity import emit_add_activity
 
@@ -64,12 +69,15 @@ def _pause_between_adds():
 @contextlib.contextmanager
 def _adding(comicid):
     """Name the series being added while it runs, see ``is_being_added``."""
+    from comicarr.app.manga import mangadex_ahead
+
     ctx = runtime.current()
     ctx.series_being_added = re.sub("^4050-", "", str(comicid))
     try:
         yield
     finally:
         ctx.series_being_added = None
+        mangadex_ahead.add_ended()
         ctx.last_series_add_ended = time.monotonic()
 
 
@@ -81,10 +89,24 @@ def is_being_added(comicid):
     return runtime.current().series_being_added == str(comicid)
 
 
+def is_add_pending(comicid):
+    """True while an add of this series waits for the mass-add worker or runs."""
+    ctx = _mass_add_runtime_context()
+    add_list = ctx.add_list if ctx is not None else runtime.current().add_list
+    with add_list.mutex:
+        waiting = [str(item["comicid"]) for item in add_list.queue if item != "exit"]
+    return str(comicid) in [re.sub("^4050-", "", waiting_id) for waiting_id in waiting] or is_being_added(comicid)
+
+
 def run_mass_add_queue(seriesQueue, issueWantQueue):
+    shared, covers = SharedReads(), _Covers()
     while True:
         if seriesQueue.qsize() >= 1:
-            _pause_between_adds()
+            upcoming = seriesQueue.queue[0]
+            if upcoming != "exit":
+                _pause_between_adds()
+                # Named before it leaves the queue, so that ``is_add_pending`` never misses it.
+                runtime.current().series_being_added = re.sub("^4050-", "", str(upcoming["comicid"]))
             item = seriesQueue.get(True)
             if item == "exit":
                 break
@@ -103,46 +125,82 @@ def run_mass_add_queue(seriesQueue, issueWantQueue):
             else:
                 logger.info("[MASS-ADD][1/%s] Now adding ComicID: %s " % (seriesQueue.qsize() + 1, item["comicid"]))
 
-            try:
-                add_kwargs = {}
-                if "suppress_addall" in item.keys():
-                    add_kwargs["suppress_addall"] = item["suppress_addall"]
-                if item.get("location"):
-                    add_kwargs["location"] = item["location"]
-                if item.get("announce"):
-                    add_kwargs["announce"] = True
-                with _adding(item["comicid"]):
+            with _adding(item["comicid"]):
+                try:
+                    add_kwargs = {}
+                    if "suppress_addall" in item.keys():
+                        add_kwargs["suppress_addall"] = item["suppress_addall"]
+                    if item.get("location"):
+                        add_kwargs["location"] = item["location"]
+                    if item.get("announce"):
+                        add_kwargs["announce"] = True
                     result = comic_add.add_comic(item["comicid"], **add_kwargs)
                     _report_unfinished_add(item["comicid"], item.get("comicname"), result)
                     if item.get("want"):
                         # Riding on the add item keeps the want behind its add with
                         # no second queue for the worker to retire past.
                         comic_add.mark_series_wanted(re.sub("^4050-", "", str(item["comicid"])))
-            except Exception as e:
-                logger.error("[MASS-ADD] Failed adding %s: %s" % (item["comicid"], e))
-                emit_add_activity("failed", item["comicid"], comicname=item.get("comicname"), reason_detail=str(e))
+                except Exception as e:
+                    logger.error("[MASS-ADD] Failed adding %s: %s" % (item["comicid"], e))
+                    emit_add_activity("failed", item["comicid"], comicname=item.get("comicname"), reason_detail=str(e))
         elif issueWantQueue.qsize() > 0:
             time.sleep(1)
             issueItem = issueWantQueue.get(True)
             comic_add.mark_issue_wanted(issueItem)
-        elif _run_library_import(seriesQueue):
+        elif _run_library_import((seriesQueue, issueWantQueue), shared, covers):
             continue
         elif mass_add_worker_should_retire(seriesQueue, issueWantQueue):
             break
     return False
 
 
-def _run_library_import(series_queue):
-    """Add the next series a library import is waiting for; False when none is."""
+class _Covers:
+    """Fetches the covers that library adds left out, beside the adds, one at a time.
+
+    ``finish_add`` fetches those it did not get to.
+    """
+
+    def __init__(self):
+        self._waiting = collections.deque()
+        self._thread = None
+
+    def fetch(self, comicid):
+        self._waiting.append(comicid)
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = start_background_thread(self._run, name="library-covers")
+
+    def _run(self):
+        # The short wait lets a finish_add that is held up by a cover go first.
+        while self._waiting and not pacing.stopped_within(0.05):
+            comic_add.fetch_cover(self._waiting.popleft())
+
+
+def _run_library_import(queues, shared, covers):
+    """Take the next step of a library import; False when none is waiting.
+
+    A step is one shared request, one add, or the end of one, so that what a
+    person puts in ``queues`` meanwhile waits for no more than that.
+    """
     try:
         item = _next_library_import()
         if item is None:
             return False
-        _add_library_import(item)
+        if _waits_for_comicvine(item):
+            # Short, so that a single add made meanwhile does not wait.
+            time.sleep(3)
+            return True
+        if item["command_kind"] == "finish_add":
+            _finish_library_import(item, queues)
+            return True
+        started = time.monotonic()
+        if not shared.read_next(item["entity_id"], _waiting_library_imports):
+            _add_library_import(item, shared, covers)
+        elif cv.limit_reached_since(started):
+            _start_comicvine_wait()
     except Exception as e:
         logger.error("[MASS-ADD] The library import could not use the database and will try again: %s" % e)
         for _ in range(10):
-            if series_queue.empty():
+            if queues[0].empty():
                 time.sleep(3)
     return True
 
@@ -154,10 +212,22 @@ def _next_library_import():
     if not runtime.current().library_import_open:
         return None
     ledger = RunLedger()
-    item = ledger.next_accepted_item("add")
+
+    def next_accepted():
+        return ledger.next_accepted_item("add") or ledger.next_accepted_item("finish_add")
+
+    item = next_accepted()
     if item is None and _requeue_interrupted_imports(ledger):
-        item = ledger.next_accepted_item("add")
+        item = next_accepted()
     return item
+
+
+def _waiting_library_imports():
+    """The IDs of the ComicVine series that library imports still have to add, in order."""
+    from comicarr.app.acquisition.runs import RunLedger
+
+    items = RunLedger().list_recoverable_items("add")
+    return [item["entity_id"] for item in items if item["state"] == "accepted" and item["entity_id"].isdecimal()]
 
 
 def _requeue_interrupted_imports(ledger):
@@ -169,13 +239,13 @@ def _requeue_interrupted_imports(ledger):
     from comicarr.app.acquisition.models import ItemOutcome
 
     requeued = 0
-    for item in ledger.list_recoverable_items("add"):
+    for item in ledger.list_recoverable_items("add") + ledger.list_recoverable_items("finish_add"):
         if item["state"] != ItemOutcome.RUNNING.value:
             continue
         if ledger.claim_recovery(item):
             ledger.record_requeue(item["run_id"], "series", item["entity_id"], reason="worker restart", replay=True)
             requeued += 1
-        else:
+        elif item["command_kind"] == "add":
             emit_add_activity(
                 "failed",
                 item["entity_id"],
@@ -185,54 +255,178 @@ def _requeue_interrupted_imports(ledger):
     return requeued
 
 
-def _status_of(comicid):
-    row = db.select_one(select(comics.c.Status).where(comics.c.ComicID == str(comicid)))
-    return row and row["Status"]
-
-
 def _report_unfinished_add(comicid, name, result):
     """Tell the operator about an add that stopped early; return why, or None when it is complete."""
-    from comicarr.app.series.queries import is_failed_add_placeholder
-
-    status = result.get("status") if isinstance(result, dict) else None
-    if status == "complete":
+    result = result if isinstance(result, dict) else {}
+    if result.get("status") == "complete":
         return None
-    error = status and result.get("error")
+    error = result.get("error")
     # A failed metadata fetch and a refused duplicate already told the operator.
-    # A retry that stopped later still has the old name, but is "Loading".
-    fetch_failed = is_failed_add_placeholder(comicid) and _status_of(comicid) != "Loading"
-    is_reported = fetch_failed or status == "duplicate" or (status and result.get("reported"))
-    if not is_reported:
+    if not result.get("reported") and result.get("status") != "duplicate":
         detail = error or "The add did not finish. See the server log for details."
         emit_add_activity("failed", comicid, comicname=name, reason_detail=detail)
-    return error or ("metadata_fetch_failed" if fetch_failed else "add_unfinished")
+    return error or ("metadata_fetch_failed" if result.get("reported") else "add_unfinished")
 
 
-def _add_library_import(item):
+def _can_finish_later(comicid):
+    """Whether the cover and the annuals of a series can follow its add."""
+    config = runtime.current().config
+    return bool(
+        config
+        and comicid.isdecimal()  # a ComicVine series
+        # These want the cover in the series folder, or the annuals in the search that ends an add.
+        and not (config.COMIC_COVER_LOCAL or config.COVER_FOLDER_LOCAL or config.ALTERNATE_LATEST_SERIES_COVERS)
+        and not (config.AUTOWANT_ALL and config.ANNUALS_ON)
+    )
+
+
+def _import_folder(item):
+    """The folder a scan found this series in, or ``None`` when the add has to choose one."""
+    from comicarr.app.series.location import SeriesLocationError, validate_series_folder
+
+    folder = item["payload"].get("folder")
+    if not folder or not os.path.isdir(folder):
+        return None
+    try:
+        return validate_series_folder(folder, runtime.current().config, comic_id=item["entity_id"])
+    except SeriesLocationError as e:
+        logger.warn("[MASS-ADD] Not using the scanned folder of %s: %s" % (item["entity_id"], e))
+        return None
+
+
+def _unpin_default_folder(comicid):
+    """Show no custom folder for a series that a scan found where an add would put it."""
+    from comicarr.app.series import location
+
+    series = db.select_one(select(comics).where(comics.c.ComicID == comicid))
+    if not location.is_location_override(series):
+        return
+    default = location.default_series_location(series)
+    if default and os.path.normpath(default) == os.path.normpath(series["ComicLocation"]):
+        db.upsert("comics", {"dirlocked": 0}, {"ComicID": comicid})
+
+
+def _start_comicvine_wait():
+    runtime.current().library_import_waits_until = time.monotonic() + watchlist_refresh.LIMIT_WAIT
+
+
+def _waits_for_comicvine(item):
+    """Whether ComicVine's hourly limit holds this step of an import up. Manga series go on."""
+    waits_until = runtime.current().library_import_waits_until
+    return waits_until is not None and time.monotonic() < waits_until and item["entity_id"].isdecimal()
+
+
+def _wait_for_comicvine(ledger, item):
+    """Queue a series again that ComicVine's hourly limit stopped, and let the import wait."""
+    logger.info(
+        "[MASS-ADD] ComicVine's hourly limit is reached. The library import goes on with %s [%s] in %s minutes"
+        % (item["payload"]["comicname"], item["entity_id"], watchlist_refresh.LIMIT_WAIT // 60)
+    )
+    _start_comicvine_wait()
+    try:
+        ledger.record_requeue(item["run_id"], "series", item["entity_id"], reason="comicvine_limit")
+    except ValueError:
+        logger.info("[MASS-ADD] %s was stopped on Activity after its add had begun" % item["entity_id"])
+
+
+def _add_library_import(item, shared, covers):
     """Add one series a library import picked, and record how it went."""
     from comicarr.app.acquisition.models import ItemOutcome
     from comicarr.app.acquisition.runs import RunLedger
+    from comicarr.app.manga import mangadex_ahead
 
     comicid, name = item["entity_id"], item["payload"]["comicname"]
+    if not mangadex_ahead.import_reads.prepare(comicid):
+        # Comicarr is stopping, and the next start goes on with this series.
+        time.sleep(0.1)
+        return
     ledger = RunLedger()
     if not ledger.claim_item(item["run_id"], "series", comicid):
+        mangadex_ahead.add_ended()
         return
     logger.info("[MASS-ADD] Now adding %s [%s] from a library import" % (name, comicid))
     failure = None
+    finish_later = _can_finish_later(comicid)
+    started = time.monotonic()
+    # A manga provider has no part in ComicVine's limit.
+    may_wait = comicid.isdecimal() and item["attempt_count"] + 1 < watchlist_refresh.LIMIT_TRIES
     try:
         with _adding(comicid):
-            result = comic_add.add_comic(comicid)
+            folder = _import_folder(item)
+            shared.hand_over(comicid)
+            result = comic_add.add_comic(
+                comicid,
+                location=folder,
+                finish_later=finish_later,
+                limit_since=started if may_wait else None,
+            )
+            if folder:
+                _unpin_default_folder(comicid)
+        status = result.get("status") if isinstance(result, dict) else None
+        if status != "complete" and may_wait and cv.limit_reached_since(started):
+            _wait_for_comicvine(ledger, item)
+            return
         failure = _report_unfinished_add(comicid, name, result)
     except Exception as e:
         failure = str(e) or type(e).__name__
         emit_add_activity("failed", comicid, comicname=name, reason_detail=failure)
     if failure:
         logger.error("[MASS-ADD] Failed adding %s [%s]: %s" % (name, comicid, failure))
+    if finish_later:
+        # Before the outcome, so a stop in between cannot lose it. A series
+        # whose issues could not be stored still gets its cover.
+        _queue_finish(ledger, item)
+        covers.fetch(comicid)
     outcome = ItemOutcome.FAILED if failure else ItemOutcome.SUCCEEDED
     try:
         ledger.record_outcome(item["run_id"], "series", comicid, outcome, reason=failure)
     except ValueError:
         logger.info("[MASS-ADD] %s [%s] was stopped on Activity after its add had begun" % (name, comicid))
+
+
+def _queue_finish(ledger, item):
+    from comicarr.app.acquisition.models import DispatchState
+
+    run_id = "%s-finish" % item["run_id"]
+    ledger.create_run(run_id, command_kind="finish_add", trigger="library_import", scope_type="series_batch")
+    if ledger.get_item(run_id, "series", item["entity_id"]) is None:
+        ledger.record_dispatch(run_id, DispatchState.ACCEPTED)
+        ledger.accept_series(run_id, [item["payload"]])
+
+
+# ComicVine counts its request limit by the hour: tries this far apart outlast it.
+_FINISH_TRIES = 7
+_FINISH_PAUSE_SECONDS = 600
+
+
+def _finish_library_import(item, queues):
+    """Get the cover and the annuals of one added series. They are for later, so nothing is reported."""
+    from comicarr.app.acquisition.models import ItemOutcome
+    from comicarr.app.acquisition.runs import RunLedger
+
+    ledger, comicid = RunLedger(), item["entity_id"]
+    if not ledger.claim_item(item["run_id"], "series", comicid):
+        return
+    failure, again = None, False
+    try:
+        with _adding(comicid):
+            comic_add.finish_add(comicid)
+    except Exception as e:
+        failure = str(e) or type(e).__name__
+        again = isinstance(e, mb.ComicVineError) and item["attempt_count"] + 1 < _FINISH_TRIES
+        logger.warn("[MASS-ADD] Could not search for the annuals of %s: %s" % (comicid, failure))
+    try:
+        if again:
+            ledger.record_requeue(item["run_id"], "series", comicid, reason=failure)
+            for _ in range(_FINISH_PAUSE_SECONDS // 3):
+                if any(queue.qsize() for queue in queues) or ledger.next_accepted_item("add"):
+                    break
+                time.sleep(3)
+        else:
+            outcome = ItemOutcome.FAILED if failure else ItemOutcome.SUCCEEDED
+            ledger.record_outcome(item["run_id"], "series", comicid, outcome, reason=failure)
+    except ValueError:
+        logger.info("[MASS-ADD] The end of the add of %s was stopped on Activity after it had begun" % comicid)
 
 
 _MASS_ADD_WORKER_LOCK = threading.RLock()
@@ -245,6 +439,8 @@ def mass_add_worker_should_retire(series_queue, issue_queue):
     add cannot land between the worker's empty check and its retirement and
     then sit on the queue with no worker to run it (#1322).
     """
+    from comicarr.app.manga import mangadex_ahead
+
     with _MASS_ADD_WORKER_LOCK:
         if not series_queue.empty() or not issue_queue.empty():
             return False
@@ -255,6 +451,7 @@ def mass_add_worker_should_retire(series_queue, issue_queue):
             # The worker loop reads again, and waits when it still fails.
             return False
         runtime.current().library_import_open = False
+        mangadex_ahead.import_reads.forget()
         ctx = _mass_add_runtime_context()
         worker = ctx.mass_add_pool if ctx is not None else runtime.current().mass_add_pool
         if worker is threading.current_thread():
@@ -331,7 +528,7 @@ def resume_library_imports():
             return 0
         _requeue_interrupted_imports(ledger)
         waiting = len(ledger.list_recoverable_items("add"))
-        if waiting:
+        if waiting or ledger.next_accepted_item("finish_add"):
             _start_library_import()
     return waiting
 

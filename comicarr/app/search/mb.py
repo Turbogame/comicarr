@@ -137,6 +137,12 @@ def haveit_for_comicvine(xmlid, comic_library):
     return haveit_for_series_id(comic_library, xmlid)
 
 
+def provider_of_series_search():
+    """Which one of the two a search for a series asks: "metron" or "comicvine"."""
+    ctx = runtime.current()
+    return "metron" if getattr(ctx.config, "USE_METRON_SEARCH", False) and ctx.metron_api else "comicvine"
+
+
 def findComic(
     name,
     mode,
@@ -156,8 +162,8 @@ def findComic(
     ``page`` is a ComicVine answer that has already been fetched: its rows are
     returned without the imprint check, and nothing is requested.
 
-    ``strict`` raises ComicVineError when ComicVine gives no usable answer to a
-    search with a ``limit``, which otherwise reads as a search without results.
+    ``strict`` raises ComicVineError when ComicVine gives no usable answer, or
+    only a part of it, which otherwise reads as a search without results.
     """
     search_start_time = time.time()
     search_name = name
@@ -172,13 +178,7 @@ def findComic(
 
         return mangadex.search_manga(name, limit=limit, offset=offset, sort=sort)
 
-    if (
-        search_type != "story_arc"
-        and not annual_check
-        and page is None
-        and runtime.current().config.USE_METRON_SEARCH
-        and runtime.current().metron_api
-    ):
+    if search_type != "story_arc" and not annual_check and page is None and provider_of_series_search() == "metron":
         logger.info("[METRON] Using Metron API for search")
         from comicarr.app.metadata import metron
 
@@ -262,7 +262,9 @@ def findComic(
 
     else:
         logger.info("[LEGACY] Fetching all results (no pagination parameters)")
-        searched = pullsearch(comicapi, comicquery, 0, search_type, sort=sort)
+        searched = pullsearch(comicapi, comicquery, 0, search_type, sort=sort, strict=strict)
+        if strict and (searched is None or _first_text(searched, "status_code") != "1"):
+            raise ComicVineError("no answer" if searched is None else _first_text(searched, "error"))
         if searched is None:
             return False
 
@@ -326,6 +328,10 @@ def findComic(
                 if searched:
                     all_pages.append((countResults // 100, searched))
                 countResults = countResults + 100
+
+        answered = [page for _offset, page in all_pages if _first_text(page, "status_code") == "1"]
+        if strict and len(answered) < pages_needed:
+            raise ComicVineError("read %d of %d pages" % (len(answered), pages_needed))
 
     for offset, searched in all_pages:
         comicResults = searched.getElementsByTagName(search_type)

@@ -26,6 +26,8 @@ Provides chapter-level tracking which aligns with Comicarr's issue-level trackin
 API Documentation: https://api.mangadex.org/docs/
 """
 
+import re
+import threading
 import time
 from datetime import datetime
 
@@ -45,21 +47,140 @@ _CHAPTER_CACHE = {}
 CACHE_TTL = 3600
 
 _last_request_time = 0
-_rate_limit_interval = 0.2
+# MangaDex allows about five requests a second for everything behind one address.
+_rate_limit_interval = 0.25
+_rate_limit_lock = threading.Lock()
+
+# https://api.mangadex.org/docs/2-limitations/: going on after HTTP 429 leads to
+# a ban of the address, which answers HTTP 403, and going on after that to no
+# answer at all. Each further request makes that last longer.
+_PAUSE_SECONDS = {429: 2, 403: 60}
+_LONGEST_PAUSE = 600
+# Requests wait for a shorter pause than this and fail at once in a longer one.
+_LONGEST_WAIT = 5
+# Each refusal doubles the interval, at most twice, until this long after the last one.
+_SLOW_SECONDS = 600
+_MOST_SLOWDOWNS = 2
+# An import does not wait any more after this many refusals without an answer in between.
+_MOST_REFUSALS = 4
+_refusal_lock = threading.Lock()
+
+
+class _Refusals:
+    """What MangaDex's refusals ask of every thread. Times are ``time.monotonic()``."""
+
+    def __init__(self):
+        self.last = None
+        self.banned = False
+        self.in_a_row = 0
+        self.slowdowns = 0
+        self.paused_until = 0
+
+
+_refusals = _Refusals()
+
+# Answers read before the add that a thread runs, see mangadex_ahead.
+_ahead = threading.local()
 
 CONTENT_RATING_MAP = {"safe": "safe", "suggestive": "suggestive", "erotica": "erotica", "pornographic": "pornographic"}
 
 
 def _rate_limit():
     """
-    Implement rate limiting for MangaDex API (5 requests/second max).
+    Wait for the next slot of the pace that all threads share.
+
+    False, without a wait, while MangaDex wants no requests for longer than that.
     """
     global _last_request_time
-    current_time = time.time()
-    elapsed = current_time - _last_request_time
-    if elapsed < _rate_limit_interval:
-        time.sleep(_rate_limit_interval - elapsed)
-    _last_request_time = time.time()
+    with _rate_limit_lock:
+        while pause_left() <= _LONGEST_WAIT:
+            ready = max(_last_request_time + _interval(), _refusals.paused_until)
+            wait = ready - time.monotonic()
+            if wait <= 0:
+                _last_request_time = time.monotonic()
+                return True
+            time.sleep(wait)
+    return False
+
+
+def _interval():
+    if _refusals.last is None or time.monotonic() - _refusals.last > _SLOW_SECONDS:
+        return _rate_limit_interval
+    return _rate_limit_interval * 2**_refusals.slowdowns
+
+
+def pause_left():
+    """For how many seconds MangaDex wants no requests."""
+    return max(0, _refusals.paused_until - time.monotonic())
+
+
+def import_pause():
+    """How long an import should wait before its next series. 0 when waiting has not helped."""
+    return pause_left() if _refusals.in_a_row <= _MOST_REFUSALS else 0
+
+
+def _asked_pause(headers):
+    """The pause in seconds that a refusal's headers ask for, or 0."""
+    try:
+        if headers.get("Retry-After"):
+            return float(headers["Retry-After"])
+        # The end of the current period, as a UNIX timestamp.
+        return float(headers.get("X-RateLimit-Retry-After") or 0) - time.time()
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_refusal(response):
+    """Whether MangaDex wants fewer requests. Its API explains any other HTTP 403 in JSON."""
+    if response.status_code != 403:
+        return response.status_code == 429
+    try:
+        return response.json().get("result") != "error"
+    except Exception:
+        return True
+
+
+def _refused(status_code, headers, sent):
+    """Pause all requests after one that was sent at ``sent``, and slow down those that follow."""
+    with _refusal_lock:
+        now = time.monotonic()
+        if _refusals.last is None or now - _refusals.last > _SLOW_SECONDS:
+            _refusals.slowdowns = 0
+        # Requests on their way together are refused together, which counts once.
+        if _refusals.last is None or sent > _refusals.last:
+            _refusals.in_a_row += 1
+            _refusals.slowdowns = min(_refusals.slowdowns + 1, _MOST_SLOWDOWNS)
+        _refusals.last = now
+        _refusals.banned = status_code == 403
+        pause = _PAUSE_SECONDS[status_code] * 2 ** min(_refusals.in_a_row - 1, 9)
+        pause = min(max(pause, _asked_pause(headers)), _LONGEST_PAUSE)
+        _refusals.paused_until = max(_refusals.paused_until, now + pause)
+        logger.warn("[MANGADEX] MangaDex refuses requests (HTTP %s). Pausing %d s." % (status_code, pause))
+
+
+def _answered():
+    _refusals.in_a_row, _refusals.banned = 0, False
+
+
+def _not_answered(sent):
+    """A request got no answer. During a ban that is a refusal, too."""
+    if _refusals.banned:
+        _refused(403, {}, sent)
+
+
+def request_key(endpoint, params):
+    """What an answer read ahead is kept under."""
+    return endpoint, repr(params)
+
+
+def use_answers(answers):
+    """Let this thread's requests take these answers, by ``request_key``. None ends it."""
+    _ahead.answers = answers
+
+
+def cover_wait():
+    """The pause before a cover when this thread's add was read ahead, else None for the usual one."""
+    return _rate_limit if getattr(_ahead, "answers", None) is not None else None
 
 
 def _make_request(endpoint, params=None, method="GET"):
@@ -74,8 +195,15 @@ def _make_request(endpoint, params=None, method="GET"):
     Returns:
         JSON response data or None on error
     """
-    _rate_limit()
+    answer = (getattr(_ahead, "answers", None) or {}).pop(request_key(endpoint, params), None)
+    if answer is not None:
+        return answer
 
+    if _rate_limit() is False:
+        logger.warn("[MANGADEX] Not asking for %s: MangaDex wants no requests for %d s" % (endpoint, pause_left()))
+        return None
+
+    sent = time.monotonic()
     url = f"{MANGADEX_API_BASE}{endpoint}"
     headers = {"User-Agent": app_user_agent()}
 
@@ -86,10 +214,12 @@ def _make_request(endpoint, params=None, method="GET"):
             response = requests.request(method, url, params=params, headers=headers, timeout=30)
 
         response.raise_for_status()
+        _answered()
         return response.json()
 
     except requests.exceptions.Timeout:
         logger.error("[MANGADEX] Request timeout for %s" % endpoint)
+        _not_answered(sent)
         return None
     except requests.exceptions.HTTPError as e:
         response = e.response
@@ -101,9 +231,12 @@ def _make_request(endpoint, params=None, method="GET"):
             "[MANGADEX] HTTP %s for %s (request-id: %s): %s"
             % (status_code, endpoint, request_id, detail or "No response body")
         )
+        if response is not None and _is_refusal(response):
+            _refused(response.status_code, response.headers, sent)
         return None
     except requests.exceptions.RequestException as e:
         logger.error("[MANGADEX] Request failed: %s" % e)
+        _not_answered(sent)
         return None
     except Exception as e:
         logger.error("[MANGADEX] Unexpected error: %s" % e)
@@ -248,6 +381,19 @@ def _search_failed(page_limit, page_offset):
     }
 
 
+_TITLE_ID = re.compile(
+    r"(?:(?:https?://)?(?:www\.)?mangadex\.org/(?:title|manga)/|md-)?"
+    r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:[/?#].*)?",
+    re.IGNORECASE,
+)
+
+
+def id_from(text):
+    """The MangaDex ID when ``text`` is one, or the link of a series; None otherwise."""
+    found = _TITLE_ID.fullmatch(str(text or "").strip())
+    return found.group(1).lower() if found else None
+
+
 def search_manga(name, limit=None, offset=None, sort=None):
     """
     Search for manga series using MangaDex API.
@@ -274,8 +420,9 @@ def search_manga(name, limit=None, offset=None, sort=None):
     page_limit = min(limit, 100) if limit else 50
     page_offset = offset if offset else 0
 
+    manga_id = id_from(name)
     params = {
-        "title": name,
+        **({"ids[]": [manga_id]} if manga_id else {"title": name}),
         "limit": page_limit,
         "offset": page_offset,
         "includes[]": ["cover_art", "author", "artist"],
@@ -416,6 +563,11 @@ def search_manga(name, limit=None, offset=None, sort=None):
         return _search_failed(page_limit, page_offset)
 
 
+def details_request(manga_id):
+    """The request for the details of one manga."""
+    return f"/manga/{manga_id}", {"includes[]": ["cover_art", "author", "artist", "tag"]}
+
+
 def get_manga_details(manga_id):
     """
     Get detailed information about a specific manga.
@@ -437,9 +589,7 @@ def get_manga_details(manga_id):
 
     logger.info("[MANGADEX] Fetching details for manga: %s" % manga_id)
 
-    params = {"includes[]": ["cover_art", "author", "artist", "tag"]}
-
-    data = _make_request(f"/manga/{manga_id}", params=params)
+    data = _make_request(*details_request(manga_id))
 
     if not data or data.get("result") != "ok":
         logger.error("[MANGADEX] Failed to fetch manga details for %s" % manga_id)
@@ -591,6 +741,18 @@ def find_by_mal_id(mal_id, title_hint=None, alternate_titles=None, *, allow_titl
     return None
 
 
+def chapters_request(manga_id, languages=None, limit=100, offset=0):
+    """The request for one page of a manga's chapter list."""
+    return "/chapter", {
+        "manga": manga_id,
+        "translatedLanguage[]": _get_languages() if languages is None else languages,
+        "limit": min(limit, 100),
+        "offset": offset,
+        "order[chapter]": "asc",
+        "includes[]": ["scanlation_group"],
+    }
+
+
 def get_manga_chapters(manga_id, languages=None, limit=100, offset=0):
     """
     Get chapter list for a manga.
@@ -608,19 +770,7 @@ def get_manga_chapters(manga_id, languages=None, limit=100, offset=0):
 
     logger.info("[MANGADEX] Fetching chapters for manga: %s (offset=%s, limit=%s)" % (manga_id, offset, limit))
 
-    if languages is None:
-        languages = _get_languages()
-
-    params = {
-        "manga": manga_id,
-        "translatedLanguage[]": languages,
-        "limit": min(limit, 100),
-        "offset": offset,
-        "order[chapter]": "asc",
-        "includes[]": ["scanlation_group"],
-    }
-
-    data = _make_request("/chapter", params=params)
+    data = _make_request(*chapters_request(manga_id, languages, limit, offset))
 
     if not data or data.get("result") != "ok":
         logger.error("[MANGADEX] Failed to fetch chapters for manga %s" % manga_id)
@@ -684,6 +834,11 @@ def _aggregate_values(container):
     return []
 
 
+def aggregate_request(manga_id):
+    """The request for a manga's volumes and chapter numbers, in every language."""
+    return "/manga/%s/aggregate" % manga_id, {}
+
+
 def get_highest_chapter_number(manga_id):
     """
     Get the highest whole chapter number a manga has reached, in any language.
@@ -709,7 +864,7 @@ def get_highest_chapter_number(manga_id):
 
     logger.info("[MANGADEX] Fetching language-unfiltered aggregate for manga: %s" % manga_id)
 
-    data = _make_request("/manga/%s/aggregate" % manga_id, params={})
+    data = _make_request(*aggregate_request(manga_id))
 
     if not data or data.get("result") != "ok":
         logger.error("[MANGADEX] Failed to fetch unfiltered aggregate for manga %s" % manga_id)

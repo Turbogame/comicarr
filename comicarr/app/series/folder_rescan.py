@@ -28,6 +28,15 @@ from comicarr.app.core.tables import annuals, comics, issues
 from comicarr.app.library import directories, filechecker, filers
 
 
+def _status(table):
+    """The status of a row, for a query that already names the series.
+
+    SQLite without statistics may choose a status index over the series index
+    and then read every issue of that status in the library. No index fits this.
+    """
+    return func.coalesce(table.c.Status, "")
+
+
 def _bulk_update_issue_rows(table, rows, fields, *, comic_id=None):
     """Persist issue updates without colliding with SQLAlchemy's SET bind names."""
     if not rows:
@@ -51,6 +60,17 @@ def _bulk_update_issue_rows(table, rows, fields, *, comic_id=None):
         stmt = stmt.where(table.c.Deleted != 1)
     with db.get_engine().begin() as conn:
         conn.execute(stmt, params)
+
+
+def _roster_by_number(roster):
+    """The issues under each number, in roster order; empty when a number cannot be read."""
+    by_number = {}
+    try:
+        for row in roster:
+            by_number.setdefault(configured.issuedigits(row["Issue_Number"]), []).append(row)
+    except Exception:
+        return {}
+    return by_number
 
 
 def force_rescan(ComicID, archive=None, module=None, recheck=False):
@@ -318,6 +338,8 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
 
     # A manually assigned issue still distinguishes volumes with the same number.
     numbers = Counter(row["Int_IssueNumber"] for row in roster if row["Int_IssueNumber"] is not None)
+    by_number = _roster_by_number(reissues)
+    seen_ids = set()
     a_start = datetime.datetime.now()
     for tmpfc in fcb:
         ANNComicID = None
@@ -359,7 +381,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
                 logger.fdebug(module + " Removed extension for issue: " + temploc)
                 temploc = temploc[:-4]
             fcdigit = configured.issuedigits(temploc)
-            for reiss in reissues:
+            for reiss in by_number.get(int(fcdigit), ()) if by_number else reissues:
                 int_iss = configured.issuedigits(reiss["Issue_Number"])
                 issyear = (reiss["IssueDate"] or "")[:4]
 
@@ -388,7 +410,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
                             continue
 
                     issuedupe = "no"
-                    for di in issuedupechk:
+                    for di in issuedupechk if reiss["IssueID"] in seen_ids else ():
                         if di["fcdigit"] == fcdigit and di["issueid"] == reiss["IssueID"]:
                             logger.fdebug(
                                 "[DUPECHECK] Duplicate issue detected ["
@@ -489,6 +511,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
                         issSize = str(tmpfc["ComicSize"])
                         logger.fdebug(module + " .......filename: " + isslocation)
                         logger.fdebug(module + " .......filesize: " + str(tmpfc["ComicSize"]))
+                        seen_ids.add(reiss["IssueID"])
                         issuedupechk.append(
                             {
                                 "fcdigit": fcdigit,
@@ -740,7 +763,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
         for table, matches in ((issues, d_issues), (annuals, d_annuals)):
             matched_ids = {row["IssueID"] for row in matches}
             stmt = select(table.c.IssueID, table.c.Location).where(
-                table.c.ComicID == ComicID, table.c.Status == "Downloaded"
+                table.c.ComicID == ComicID, _status(table) == "Downloaded"
             )
             if table is annuals:
                 stmt = stmt.where(table.c.Deleted != 1)
@@ -764,7 +787,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
     arcfiles = 0
     arcanns = 0
     arcissues_row = db.select_one(
-        select(func.count()).select_from(issues).where((issues.c.ComicID == ComicID) & (issues.c.Status == "Archived"))
+        select(func.count()).select_from(issues).where((issues.c.ComicID == ComicID) & (_status(issues) == "Archived"))
     )
     arcissues_cnt = list(arcissues_row.values())[0] if arcissues_row else 0
     if int(arcissues_cnt) > 0:
@@ -799,7 +822,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
         ignoresi_row = db.select_one(
             select(func.count())
             .select_from(issues)
-            .where((issues.c.ComicID == ComicID) & (issues.c.Status == "Ignored"))
+            .where((issues.c.ComicID == ComicID) & (_status(issues) == "Ignored"))
         )
         ignoresa_row = db.select_one(
             select(func.count())
@@ -820,7 +843,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
         snatches_row = db.select_one(
             select(func.count())
             .select_from(issues)
-            .where((issues.c.ComicID == ComicID) & (issues.c.Status == "Snatched"))
+            .where((issues.c.ComicID == ComicID) & (_status(issues) == "Snatched"))
         )
         snatches_cnt = list(snatches_row.values())[0] if snatches_row else 0
         if int(snatches_cnt) > 0:
@@ -835,7 +858,7 @@ def force_rescan(ComicID, archive=None, module=None, recheck=False):
         ignoresa_row = db.select_one(
             select(func.count())
             .select_from(issues)
-            .where((issues.c.ComicID == ComicID) & (issues.c.Status == "Ignored"))
+            .where((issues.c.ComicID == ComicID) & (_status(issues) == "Ignored"))
         )
         ignoresb_row = db.select_one(
             select(func.count())

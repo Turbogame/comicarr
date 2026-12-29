@@ -15,21 +15,31 @@ import type {
 } from "@/components/activity/timeline/types";
 import {
   ACTIVITY_COALESCE_MS,
+  ACTIVITY_PACE,
   CATCH_UP_LIMIT,
-  LIBRARY_REFRESH_MS,
+  IMPORTED_LIST_PACE,
+  ISSUE_LIST_KEYS,
+  ISSUE_PACE,
+  LIBRARY_PACE,
   NO_TROUBLE,
   collateralKeys,
   comicAddedDetail,
   eventsSince,
+  issueKeys,
   latchOnAttention,
   latchOnEvent,
+  listsIssue,
+  movesIssue,
   openTrouble,
   parseActivityEvent,
   type TroubleLatch,
   type TroubleToast,
 } from "@/lib/activityLive";
+import { createPacedRefresh } from "@/lib/pacedRefresh";
 import {
-  recheckSeriesAdds,
+  checkSeriesAdds,
+  getLastAttempt,
+  noteToldFailure,
   settleSeriesAdd,
   type SeriesAdd,
 } from "@/lib/seriesAdds";
@@ -101,10 +111,8 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
   const lossTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const coalesceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectDelayRef = useRef(1000); // Start with 1 second
-  const libraryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const releaseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const needsCatchUpRef = useRef(false); // Data was read without a stream open
-  const streamLostRef = useRef(false); // By the server, not by hiding the tab
   const lastEventIdRef = useRef<TimelineEvent["event_id"] | null>(null);
   const latchRef = useRef<TroubleLatch>(NO_TROUBLE);
 
@@ -132,7 +140,8 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
     let isMounted = true;
 
     const pendingCollateral = new Map<string, string[]>();
-    let libraryPending = false;
+    const pendingIssuePages = new Map<string, readonly unknown[]>();
+    const paced = createPacedRefresh();
     let hiddenAt = Date.now();
     let troubleToasts = 0;
 
@@ -149,33 +158,37 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       });
     };
 
-    const recheckAdds = async (wasLost: boolean) => {
-      const failed = await recheckSeriesAdds(wasLost);
-      if (isMounted) failed.forEach(toastFailedAdd);
-    };
-
     /** Refetch the library lists alone: `exact` spares open series pages. */
-    const invalidateLibrary = () => {
-      if (libraryTimeoutRef.current) {
-        libraryPending = true;
-        return;
-      }
-      queryClient.invalidateQueries({ queryKey: ["series"], exact: true });
-      queryClient.invalidateQueries({ queryKey: ["series", "names"] });
-      libraryTimeoutRef.current = setTimeout(() => {
-        libraryTimeoutRef.current = null;
-        if (!libraryPending) return;
-        libraryPending = false;
-        invalidateLibrary();
-      }, LIBRARY_REFRESH_MS);
-    };
+    const refreshLibrary = () =>
+      paced.request("library", LIBRARY_PACE, () =>
+        Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["series"], exact: true }),
+          queryClient.invalidateQueries({ queryKey: ["series", "names"] }),
+        ]),
+      );
 
     const flushCollateral = () => {
       for (const [key, queryKey] of pendingCollateral) {
-        if (key === "series") invalidateLibrary();
-        else queryClient.invalidateQueries({ queryKey });
+        if (key === "series") refreshLibrary();
+        else {
+          paced.request(key, ACTIVITY_PACE, () =>
+            queryClient.invalidateQueries({ queryKey }),
+          );
+        }
       }
       pendingCollateral.clear();
+      for (const [hash, queryKey] of pendingIssuePages) {
+        if (hash === "series") {
+          paced.request("imported", IMPORTED_LIST_PACE, async () =>
+            refreshLibrary(),
+          );
+        } else {
+          paced.request(`issue:${hash}`, ISSUE_PACE, () =>
+            queryClient.invalidateQueries({ queryKey, exact: true }),
+          );
+        }
+      }
+      pendingIssuePages.clear();
     };
 
     /**
@@ -183,14 +196,18 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
      * one batch. Also flushes whatever collateral caches the coalesced burst
      * touched (series/arc adds and refreshes).
      */
-    const invalidateActivitySurfaces = () => {
+    const refreshActivitySurfaces = () => {
       if (coalesceTimeoutRef.current) {
         clearTimeout(coalesceTimeoutRef.current);
         coalesceTimeoutRef.current = null;
       }
-      for (const queryKey of ACTIVITY_INVALIDATION_KEYS) {
-        queryClient.invalidateQueries({ queryKey });
-      }
+      paced.request("activity", ACTIVITY_PACE, () =>
+        Promise.all(
+          ACTIVITY_INVALIDATION_KEYS.map((queryKey) =>
+            queryClient.invalidateQueries({ queryKey }),
+          ),
+        ),
+      );
       flushCollateral();
     };
 
@@ -200,31 +217,35 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       }
     };
 
-    // The newest report about each series add since the stream opened. A
-    // timeline read may bring an older one after it.
-    const lastAddReports = new Map<string, number>();
-
     /**
      * What an event changes outside the activity surfaces, live or missed.
      * Returns whether the user knows from here, or from before, that an add
      * from the Search page failed.
      */
-    const applyEvent = (event: TimelineEvent) => {
+    const applyEvent = (event: TimelineEvent, lastAttempt?: number) => {
       for (const queryKey of collateralKeys(event)) {
         pendingCollateral.set(queryKey.join("/"), queryKey);
       }
+      for (const queryKey of issueKeys(event)) {
+        pendingIssuePages.set(queryKey.join("/"), queryKey);
+      }
+      if (movesIssue(event)) {
+        for (const queryKey of ISSUE_LIST_KEYS) {
+          for (const query of queryClient.getQueryCache().findAll({
+            queryKey,
+            predicate: ({ state }) => listsIssue(state.data, event.subject_id),
+          })) {
+            pendingIssuePages.set(query.queryHash, query.queryKey);
+          }
+        }
+      }
       const detail = comicAddedDetail(event);
       if (!detail) return false;
-      const reportId = Number(event.event_id);
-      if (reportId <= (lastAddReports.get(event.subject_id) ?? -1)) {
-        return event.status === "failed";
-      }
-      lastAddReports.set(event.subject_id, reportId);
+      // Discover waits for the end of its own add, however late that comes.
       window.dispatchEvent(new CustomEvent("comic-added", { detail }));
-      const { failed, isKnown } = settleSeriesAdd(JSON.parse(detail));
-      if (!failed) return isKnown;
-      toastFailedAdd(failed);
-      return true;
+      const { failed, isKnown } = settleSeriesAdd(event, lastAttempt);
+      if (failed) toastFailedAdd(failed);
+      return isKnown;
     };
 
     /**
@@ -232,12 +253,13 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
      * timeline says which caches the missed events touched, so an idle server
      * costs no library download.
      */
-    const catchUp = async (wasLost: boolean) => {
+    const catchUp = async () => {
       const since = lastEventIdRef.current;
+      const lastAttempt = getLastAttempt();
       // Read before the refetched attention count can arm the latch.
       const latch = latchRef.current;
       const toastsBefore = troubleToasts;
-      invalidateActivitySurfaces();
+      refreshActivitySurfaces();
       invalidateAi();
 
       const recent = await readTimeline(CATCH_UP_LIMIT).catch(() => []);
@@ -246,16 +268,23 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         lastEventIdRef.current = recent[0].event_id;
       }
       const { events, complete } = eventsSince(recent, since);
-      const reported = new Set<TimelineEvent>();
-      for (const event of events) {
-        if (applyEvent(event)) reported.add(event);
-      }
-      void recheckAdds(wasLost);
+      const toldIds = new Set(
+        events
+          .filter((event) => applyEvent(event, lastAttempt))
+          .map((event) => event.subject_id),
+      );
       if (complete) {
         flushCollateral();
       } else {
         pendingCollateral.clear();
-        for (const queryKey of [["series"], ["wanted"], ["storyArcs"]]) {
+        pendingIssuePages.clear();
+        for (const queryKey of [
+          ["series"],
+          ["wanted"],
+          ["storyArcs"],
+          ["issue-detail"],
+          ["upcoming"],
+        ]) {
           queryClient.invalidateQueries({ queryKey });
         }
       }
@@ -268,13 +297,19 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       });
 
       const trouble = openTrouble(
-        events.filter((event) => !reported.has(event)),
+        events.filter(
+          (event) =>
+            event.activity !== "add" ||
+            event.subject_type !== "series" ||
+            !toldIds.has(event.subject_id),
+        ),
       );
       if (!trouble || troubleToasts !== toastsBefore) return;
       const { latch: next, toast } = latchOnEvent(latch, trouble, Date.now());
       if (!toast) return;
       latchRef.current = next;
       toastTrouble(toast);
+      if (trouble.activity === "add") noteToldFailure(trouble.subject_id);
     };
 
     /**
@@ -285,7 +320,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       if (coalesceTimeoutRef.current) return;
       coalesceTimeoutRef.current = setTimeout(() => {
         coalesceTimeoutRef.current = null;
-        invalidateActivitySurfaces();
+        refreshActivitySurfaces();
       }, ACTIVITY_COALESCE_MS);
     };
 
@@ -327,7 +362,6 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
 
       evtSource.onopen = () => {
         console.log("[SSE] Connection established");
-        lastAddReports.clear();
         setIsConnected(true);
         setIsReconnecting(false);
         setConnectionLost(false);
@@ -337,7 +371,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         }
 
         if (needsCatchUpRef.current) {
-          void catchUp(streamLostRef.current);
+          void catchUp();
 
           fetch("/api/auth/check-session")
             .then((r) => r.json())
@@ -348,13 +382,11 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
               }
             })
             .catch(() => {});
-        } else {
-          // An add may have finished before the stream first opened.
-          void recheckAdds(false);
         }
+        // An add may have finished without a stream.
+        checkSeriesAdds((add) => isMounted && toastFailedAdd(add));
 
         needsCatchUpRef.current = true;
-        streamLostRef.current = false;
         reconnectDelayRef.current = 1000;
       };
 
@@ -363,8 +395,6 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         // The browser gives up by itself only when it got an HTTP answer. That
         // is Comicarr refusing the tab, or a proxy whose Comicarr is away.
         const refused = evtSource.readyState === EventSource.CLOSED;
-        streamLostRef.current = true;
-        needsCatchUpRef.current = true;
         evtSource.close();
         if (!isMounted) return;
         const delay = reconnectLater();
@@ -393,7 +423,9 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         );
         latchRef.current = latch;
         // One message for one failure.
-        if (toast && !isReported) toastTrouble(toast);
+        if (!toast || isReported) return;
+        toastTrouble(toast);
+        if (event.activity === "add") noteToldFailure(event.subject_id);
       });
 
       evtSource.addEventListener("ai_activity", (e: MessageEvent) => {
@@ -428,7 +460,6 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
 
         // Docker and systemd start a stopped server again.
         evtSource.close();
-        streamLostRef.current = true;
         reconnectLater();
       });
     };
@@ -487,6 +518,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
           eventSourceRef.current?.close();
         }
         retryIfDisconnected();
+        paced.resume();
       }
     };
 
@@ -507,7 +539,6 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         reconnectTimeoutRef,
         lossTimeoutRef,
         coalesceTimeoutRef,
-        libraryTimeoutRef,
         releaseTimeoutRef,
       ]) {
         if (timer.current) {
@@ -516,6 +547,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         }
       }
       pendingCollateral.clear();
+      paced.stop();
 
       if (eventSourceRef.current) {
         console.log("[SSE] Closing connection");
