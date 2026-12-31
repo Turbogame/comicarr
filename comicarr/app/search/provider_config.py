@@ -22,7 +22,9 @@ only module that still needs the raw tuple shape.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import re
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 
 from comicarr.app.common.redaction import redact_sensitive_text
@@ -35,6 +37,8 @@ _PROVIDER_BOOLEAN_TRUE = {"1", "true", "yes", "on"}
 PROVIDER_BOOLEAN_INDEXES = (2, 5)
 
 DEFAULT_NEWZNAB_RSS_UID = "1"
+# For an indexer that is added without a number, as in Sonarr. One from before the setting has none, which is 0.
+DEFAULT_MINIMUM_SEEDERS = 1
 
 
 def canonical_provider_boolean(value):
@@ -179,6 +183,42 @@ def join_newznab_category_field(uid, categories):
     return "%s#%s" % (uid, categories) if categories else uid
 
 
+def minimum_seeders_key(name, host) -> str:
+    """Names a Torznab indexer in TORZNAB_MINIMUM_SEEDERS by its name and address, which no two indexers share.
+
+    Not by its id: ids are given out again after a restart, so a number that an older version or another
+    writer of the list left behind would go to the next indexer with that id.
+    """
+    try:
+        # Without a password or API key in the address, so that the key tells nothing of them and outlives them.
+        parts = urlsplit(str(host or "").strip())
+        address = "%s://%s%s" % (parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path)
+    except ValueError:
+        address = ""
+    identity = "%s\n%s" % (str(name or "").strip(), address)
+    return hashlib.sha256(identity.encode()).hexdigest()[:12]
+
+
+def parse_minimum_seeders(value) -> dict[str, int]:
+    """Read TORZNAB_MINIMUM_SEEDERS ("<key>:3, <key>:1") as minimums by indexer key, without what can't be read."""
+    return {key: int(number) for key, number in re.findall(r"\b([0-9a-f]{12}):(\d+)\b", str(value or ""))}
+
+
+def serialize_minimum_seeders(entries, minimums) -> str:
+    """Write the minimum of each Torznab entry; what belongs to no entry is gone."""
+    return ", ".join(
+        "%s:%s" % (minimum_seeders_key(entry[0], entry[1]), number)
+        for entry, number in zip(entries, minimums, strict=True)
+        if number
+    )
+
+
+def torznab_minimum_seeders(config, name, host) -> int:
+    """The minimum of the Torznab indexer with this name and address. One without a number has 0."""
+    stored = parse_minimum_seeders(getattr(config, "TORZNAB_MINIMUM_SEEDERS", ""))
+    return stored.get(minimum_seeders_key(name, host), 0)
+
+
 @dataclass(frozen=True)
 class SearchProvider:
     """One configured Newznab or Torznab Search provider, fields by name.
@@ -198,6 +238,8 @@ class SearchProvider:
     enabled: bool
     rss_uid: str | None = None
     id: int | None = None
+    # Torznab only, and not part of the entry: see TORZNAB_MINIMUM_SEEDERS.
+    minimum_seeders: int = 0
 
     @classmethod
     def from_entry(cls, kind, entry) -> "SearchProvider":
@@ -252,7 +294,10 @@ def providers_from_config(config, kind) -> list[SearchProvider]:
     records = []
     for entry in getattr(config, attr_name, None) or []:
         try:
-            records.append(SearchProvider.from_entry(kind, entry))
+            record = SearchProvider.from_entry(kind, entry)
+            if kind == "torznab":
+                record = replace(record, minimum_seeders=torznab_minimum_seeders(config, record.name, record.host))
+            records.append(record)
         except (TypeError, ValueError):
             continue
     return records

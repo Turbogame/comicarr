@@ -36,6 +36,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 import feedparser
 import requests
 
+from comicarr.app.search.provider_config import torznab_minimum_seeders
+
 PROWLARR_NAME = "Prowlarr"
 PROWLARR_PROVIDER_ID = 202
 PROWLARR_USENET_NAME = "Prowlarr (Usenet)"
@@ -45,6 +47,8 @@ USENET = "usenet"
 SEARCH_PATH = "/api/v1/search"
 DEFAULT_CATEGORIES = "7030"
 RESULT_LIMIT = 100
+# What Prowlarr takes as "all Usenet indexers" and "all torrent indexers".
+INDEXER_IDS = {USENET: "-1", TORRENT: "-2"}
 
 
 def _text(value) -> str:
@@ -85,6 +89,21 @@ def enabled(config) -> bool:
 def usenet_enabled(config) -> bool:
     """Prowlarr's Usenet results are searched only when the operator opts in."""
     return bool(getattr(config, "PROWLARR_USENET", False) is True and configured(config))
+
+
+def minimum_seeders(config, torznab_entry) -> int:
+    """The minimum number of seeders of the indexer with this entry, Prowlarr itself or a Torznab one."""
+    if not torznab_entry or len(torznab_entry) < 7:
+        return 0
+    if torznab_entry[6] == PROWLARR_PROVIDER_ID:
+        return getattr(config, "PROWLARR_MINIMUM_SEEDERS", 0) or 0
+    # The entry of a search can carry a made-up name ("Torznab 1"), so take name and address of the configured
+    # one with this id, as Settings does. Ids are not given out again while the app runs.
+    listed = getattr(config, "EXTRA_TORZNABS", None)
+    for entry in listed if isinstance(listed, (list, tuple)) else ():
+        if len(entry) >= 7 and str(entry[6]) == str(torznab_entry[6]):
+            return torznab_minimum_seeders(config, entry[0], entry[1])
+    return torznab_minimum_seeders(config, torznab_entry[0], torznab_entry[1])
 
 
 def provider_entry(config) -> tuple:
@@ -150,15 +169,31 @@ def is_search_endpoint(host) -> bool:
     return urlsplit(_text(host)).path.rstrip("/").lower().endswith(SEARCH_PATH)
 
 
-def search_url(endpoint, query, category_field) -> str:
+def search_url(endpoint, query, category_field, protocol) -> str:
     """The aggregated search URL; the caller appends ``&apikey=``.
 
-    ``query`` arrives already %20-encoded by the search loop.
+    ``query`` arrives already %20-encoded by the search loop. Only the indexers
+    of ``protocol`` are asked: results of the others would be dropped, and each
+    search counts toward an indexer's daily limit.
     """
-    url = "%s?type=search&limit=%s&query=%s" % (endpoint.rstrip("/"), RESULT_LIMIT, query)
+    url = "%s?type=search&limit=%s&query=%s&indexerIds=%s" % (
+        endpoint.rstrip("/"),
+        RESULT_LIMIT,
+        query,
+        INDEXER_IDS[protocol],
+    )
     for category in categories(category_field):
         url += "&categories=" + quote(category)
     return url
+
+
+def has_no_indexer(response) -> bool:
+    """Whether Prowlarr says that it has no indexer of the wanted kind to ask.
+
+    It answers HTTP 400 with this message when there is none, or when all of
+    them are off or rest after failures. Without ``indexerIds`` that is an empty list.
+    """
+    return response.status_code == 400 and b"all selected indexers being unavailable" in response.content
 
 
 def _rfc2822(value) -> str | None:

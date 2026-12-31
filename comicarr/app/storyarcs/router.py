@@ -16,10 +16,11 @@ Small, well-bounded, minimal cross-domain dependencies (Phase 3).
 import asyncio
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 
 from comicarr.app.core.exceptions import NotFoundError
 from comicarr.app.core.security import require_session
+from comicarr.app.metadata.cover_thumbs import CoverWidth, cover_response
 from comicarr.app.storyarcs import service as arc_service
 
 router = APIRouter(prefix="/api", tags=["storyarcs"])
@@ -70,12 +71,16 @@ async def save_generated_arc(request: Request):
 
 
 @router.get("/storyarcs/images/{cv_arc_id}", dependencies=[Depends(require_session)])
-def get_arc_image(cv_arc_id: str):
+async def get_arc_image(
+    cv_arc_id: str,
+    request: Request,
+    w: CoverWidth | None = Query(None, description="Slot width in device pixels; omit for the full picture"),
+):
     """The picture of a story arc."""
-    image = arc_service.arc_image(cv_arc_id)
+    image = await asyncio.to_thread(arc_service.arc_image, cv_arc_id)
     if image is None:
         raise NotFoundError("No picture for story arc: %s" % cv_arc_id)
-    return FileResponse(image, media_type="image/jpeg")
+    return await cover_response(request, image, w)
 
 
 @router.post("/storyarcs", dependencies=[Depends(require_session)])
@@ -113,14 +118,12 @@ def delete_story_arc(arc_id: str):
     return arc_service.delete_arc(arc_id)
 
 
-@router.put(
-    "/storyarcs/{arc_id}/issues/{issue_arc_id}/status",
-    dependencies=[Depends(require_session)],
-)
+@router.put("/storyarcs/{arc_id}/issues/{issue_arc_id}/status")
 def set_arc_issue_status(
     arc_id: str,
     issue_arc_id: str,
     request_body: dict = None,
+    username: str = Depends(require_session),
 ):
     """Set the status of an individual arc issue."""
     if request_body is None:
@@ -130,7 +133,7 @@ def set_arc_issue_status(
     if not status:
         return JSONResponse(status_code=400, content={"detail": "Missing status"})
 
-    result = arc_service.set_issue_status(issue_arc_id, status)
+    result = arc_service.set_issue_status(issue_arc_id, status, audit_identity=username)
     if not result["success"]:
         return JSONResponse(
             status_code=int(result.get("status_code") or 400),

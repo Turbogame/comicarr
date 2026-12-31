@@ -17,6 +17,7 @@ import pytest
 from comicarr.app.config import ini as config_module
 from comicarr.app.core import encrypted as encrypted_module
 from comicarr.app.core import runtime
+from comicarr.app.search.provider_config import minimum_seeders_key
 from comicarr.app.system import carepackage
 from comicarr.app.system.carepackage import carePackage
 
@@ -139,6 +140,9 @@ def test_carepackage_redacts_fernet_provider_extras_without_runtime_config(tmp_p
         "extra_newznabs": ", ".join(["Newz", "https://newz.test", "1", newznab_token, "5030", "1", "101"])
     }
     parser["Torznab"] = {"extra_torznabs": ", ".join(["Torz", "https://torz.test", "1", torznab_token, "5070", "1"])}
+    # Beside the name it would confirm a guessed address.
+    minimum_key = minimum_seeders_key("Torz", "https://torz.test")
+    parser["Torznab"]["torznab_minimum_seeders"] = "%s:3" % minimum_key
     config_path = data_dir / "config.ini"
     with open(config_path, "w") as config_file:
         parser.write(config_file)
@@ -175,6 +179,7 @@ def test_carepackage_redacts_fernet_provider_extras_without_runtime_config(tmp_p
         zipped_config = bundle.read("clean_config.ini").decode("utf-8")
 
     for secret in (
+        minimum_key,
         newznab_secret,
         torznab_secret,
         newznab_token,

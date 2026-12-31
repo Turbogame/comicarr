@@ -35,6 +35,7 @@ import {
 import { SeriesContentKind } from "@/components/series/SeriesContentKind";
 import { SeriesSearchProviders } from "@/components/series/SeriesSearchProviders";
 import { SeriesFolder } from "@/components/series/SeriesFolder";
+import { useHistoryScroll, useHistoryState } from "@/hooks/useHistoryPlace";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { useSearchBlockers } from "@/hooks/useAcquisitionHealth";
@@ -59,6 +60,7 @@ import {
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
+import NewRunBanner from "@/components/releases/NewRunBanner";
 import { ReleaseReviewSheet } from "@/components/releases/ReleaseReviewSheet";
 import { ShelfChip } from "@/components/shelf/ShelfChip";
 import {
@@ -82,6 +84,7 @@ import {
   useSearchMissingPreview,
   useSearchRun,
   useSeriesDetail,
+  usePendingIssueStatuses,
   useSetIssueStatus,
   useUpdateSeriesSearchSettings,
   useUpdateSeriesContentKind,
@@ -96,6 +99,7 @@ import type {
   SettableIssueStatus,
 } from "@/types";
 import { isNotFoundError } from "@/lib/api";
+import { formatRouteReason } from "@/lib/routeReasons";
 import {
   getLedgerKind,
   isIssueInFlight,
@@ -112,19 +116,6 @@ import { GRID_LIST_HEADER } from "@/components/data-table/gridColumns";
 
 type IssueFilter =
   "all" | "have" | "in_volume" | "wanted" | "not_wanted" | "not_on_shelf";
-
-const ROUTE_REASON_COPY = (): Record<string, string> => ({
-  no_viable_acquisition_route: t`No download route is configured yet. Enable a DDL, Usenet, or torrent route in Settings.`,
-  route_health_unavailable: t`Route health could not be read. Check the server logs, then refresh this preview.`,
-  disabled: t`Every download route is disabled. Enable one in Settings, along with at least one provider.`,
-  provider_not_configured: t`No Usenet indexer is configured. Add and enable one in Search settings.`,
-  provider_disabled: t`Usenet indexers are configured but disabled. Enable one in Search settings.`,
-  downloader_disabled: t`The Usenet download client is disabled. Choose one in Download client settings.`,
-  client_not_ready: t`The download client is missing its host or API key. Finish configuring it in Settings.`,
-  path_not_ready: t`The configured download directory does not exist on the server. Check the path and any container mounts.`,
-  providers_temporarily_blocked: t`Every provider is in a temporary backoff. This clears on its own — try again shortly.`,
-  unsupported_restart_correlation: t`The selected download client cannot correlate downloads across a restart. Choose a client that can.`,
-});
 
 const ROUTE_REASON_FIX = (): Record<string, { label: string; to: string }> => ({
   provider_not_configured: {
@@ -191,14 +182,6 @@ function SearchMissingButton({
       <Search />
       {missing > 0 ? t`Search ${missing} wanted` : t`Search wanted`}
     </Button>
-  );
-}
-
-function formatRouteReason(reason?: string | null): string {
-  if (!reason) return t`No safe acquisition route is currently ready.`;
-  return (
-    ROUTE_REASON_COPY()[reason] ??
-    t`Search is blocked: ${ph({ reason: reason.replace(/_/g, " ") })}.`
   );
 }
 
@@ -283,9 +266,25 @@ export default function SeriesDetailPage() {
       mutationObserver.disconnect();
     };
   }, []);
+  const keepBodyScroll = useHistoryScroll("body");
+  const keepListScroll = useHistoryScroll("list");
+  const bodyRef = useCallback(
+    (body: HTMLDivElement | null) => {
+      const stopObserving = observeBody(body);
+      const stopKeeping = keepBodyScroll(body);
+      return () => {
+        stopObserving?.();
+        stopKeeping?.();
+      };
+    },
+    [observeBody, keepBodyScroll],
+  );
   const confirm = useConfirm();
-  const [filter, setFilter] = useState<IssueFilter>("all");
-  const [tab, setTab] = useState<"issues" | "volumes" | "settings">("issues");
+  const [filter, setFilter] = useHistoryState<IssueFilter>("filter", "all");
+  const [tab, setTab] = useHistoryState<"issues" | "volumes" | "settings">(
+    "tab",
+    "issues",
+  );
   const [searchDialogOpen, setSearchDialogOpen] = useState(false);
   const [preview, setPreview] = useState<SearchMissingPreview | null>(null);
   const [searchOutcome, setSearchOutcome] =
@@ -315,7 +314,23 @@ export default function SeriesDetailPage() {
   const retrySearchRun = useRetrySearchRun();
   const searchSettingsMutation = useUpdateSeriesSearchSettings();
   const contentKindMutation = useUpdateSeriesContentKind();
-  const setIssueStatus = useSetIssueStatus();
+  const savingStatuses = usePendingIssueStatuses();
+  const pendingStatuses = useMemo(
+    () =>
+      new Map(
+        savingStatuses.flatMap((change) =>
+          change
+            ? [
+                [
+                  issueRowKey({ id: change.issueId, annual: change.annual }),
+                  change.status,
+                ] as const,
+              ]
+            : [],
+        ),
+      ),
+    [savingStatuses],
+  );
   const bulkSetIssueStatus = useBulkSetIssueStatus();
   const { startReview, reviewSheetProps } = useInteractiveReview();
   const searchBlocker = useSearchBlockers().blockers[0];
@@ -415,21 +430,21 @@ export default function SeriesDetailPage() {
     [bulkPending],
   );
 
-  const mutateIssueStatus = setIssueStatus.mutate;
+  const { mutateAsync: mutateIssueStatus } = useSetIssueStatus();
   const handleIssueStatusSelect = useCallback(
     (issue: Issue, status: SettableIssueStatus) => {
       const issueId = issue.id ?? issue.IssueID;
       if (!issueId || bulkPending) return;
-      mutateIssueStatus(
-        { issueId: String(issueId), annual: Boolean(issue.annual), status },
-        {
-          onError: (statusError) =>
-            addToast({
-              type: "error",
-              title: t`Error`,
-              description: t`Failed to update status: ${ph({ message: statusError.message })}`,
-            }),
-        },
+      mutateIssueStatus({
+        issueId: String(issueId),
+        annual: Boolean(issue.annual),
+        status,
+      }).catch((statusError: Error) =>
+        addToast({
+          type: "error",
+          title: t`Error`,
+          description: t`Failed to update status: ${ph({ message: statusError.message })}`,
+        }),
       );
     },
     [addToast, bulkPending, mutateIssueStatus],
@@ -720,7 +735,7 @@ export default function SeriesDetailPage() {
   const handleBulkSetStatus = async (status: SettableIssueStatus) => {
     if (
       bulkSetIssueStatus.isPending ||
-      setIssueStatus.isPending ||
+      savingStatuses.length > 0 ||
       selectedTargets.length === 0
     )
       return;
@@ -873,7 +888,7 @@ export default function SeriesDetailPage() {
         table the inner scroller.
       */}
       <div
-        ref={observeBody}
+        ref={bodyRef}
         onScroll={onBodyScroll}
         className={`min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden ${headerFits ? "split:flex split:flex-col split:overflow-hidden" : ""}`}
         data-testid="series-body-scroll"
@@ -1078,6 +1093,10 @@ export default function SeriesDetailPage() {
               </div>
             </div>
 
+            {!mangaView && comicId && (
+              <NewRunBanner seriesId={comicId} className="mt-4" />
+            )}
+
             {/* Owned, in progress, the rest: one bar, no percentage score. */}
             {mangaView ? (
               <MangaCoverageBar progress={mangaView.progress} />
@@ -1215,7 +1234,7 @@ export default function SeriesDetailPage() {
                 </span>
                 <IssueStatusMenu
                   disabled={
-                    bulkSetIssueStatus.isPending || setIssueStatus.isPending
+                    bulkSetIssueStatus.isPending || savingStatuses.length > 0
                   }
                   trigger={
                     <Button
@@ -1262,6 +1281,7 @@ export default function SeriesDetailPage() {
             )}
 
             <div
+              ref={keepListScroll}
               className={`@container min-w-0 md:overflow-x-auto ${headerFits ? "split:min-h-0 split:flex-1 split:overflow-auto" : ""}`}
               data-testid="series-issue-list"
             >
@@ -1332,6 +1352,7 @@ export default function SeriesDetailPage() {
                     key={comicId}
                     issues={filteredIssues}
                     selectedRows={selectedRows}
+                    pendingStatuses={pendingStatuses}
                     shelfCount={shelfOnIssues ? shelfCount : null}
                     row={{
                       comicId: comicId ?? "",
@@ -1339,7 +1360,6 @@ export default function SeriesDetailPage() {
                       isManga,
                       showVolume: Boolean(mangaView),
                       canSearch: !searchBlocker,
-                      statusPending: setIssueStatus.isPending,
                       bulkPending,
                       onToggle: toggleRowSelected,
                       onSetStatus: handleIssueStatusSelect,

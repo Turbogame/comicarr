@@ -32,15 +32,19 @@ import {
 } from "@/lib/seriesAdds";
 import type { TimelineEvent } from "@/components/activity/timeline/types";
 
-const { addToast } = vi.hoisted(() => ({ addToast: vi.fn() }));
+const { addToast, removeToast } = vi.hoisted(() => ({
+  addToast: vi.fn(() => "toast-1"),
+  removeToast: vi.fn(),
+}));
 vi.mock("@/components/ui/toast", () => ({
-  useToast: () => ({ addToast }),
+  useToast: () => ({ addToast, removeToast }),
 }));
 
 const {
   HIDDEN_RELEASE_MS,
   MAX_RECONNECT_DELAY_MS,
   PROLONGED_LOSS_MS,
+  PROXY_RELOAD_MS,
   REFUSED_RECONNECT_DELAY_MS,
   useServerEvents,
 } = await import("@/hooks/useServerEvents");
@@ -147,6 +151,7 @@ beforeEach(() => {
   vi.stubGlobal("EventSource", MockEventSource);
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
   addToast.mockClear();
+  removeToast.mockClear();
   queryClient = createClient();
   invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 });
@@ -450,6 +455,154 @@ describe("reconnect", () => {
     expect(REFUSED_RECONNECT_DELAY_MS).toBe(64_000);
   });
 
+  describe("a tab whose session is over", () => {
+    const PAGE = "/library/42";
+    let location: { pathname: string; origin: string; reload: () => void };
+
+    /** `session` answers the sign-in check, `page` a load of this page. */
+    async function open(
+      session: () => Response | Promise<Response>,
+      page: () => Response = () => new Response("<html>"),
+    ) {
+      location = {
+        pathname: PAGE,
+        origin: window.location.origin,
+        reload: vi.fn(),
+      };
+      vi.stubGlobal("location", location);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | string) => {
+          if (String(input).includes("check-session")) return session();
+          return input === location.pathname
+            ? page()
+            : Response.json({ status: "ok" });
+        }),
+      );
+      mount();
+      act(() => MockEventSource.latest.open());
+      await act(() => vi.advanceTimersByTimeAsync(PROXY_RELOAD_MS));
+    }
+
+    async function failPoll(error: Error = new ApiError(401)) {
+      await act(async () => {
+        await queryClient
+          .fetchQuery({
+            queryKey: ["poll"],
+            queryFn: () => Promise.reject(error),
+          })
+          .catch(() => {});
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+    }
+
+    async function refuseStream(times = 1) {
+      for (let i = 0; i < times; i += 1) {
+        act(refuse);
+        await act(() => vi.advanceTimersByTimeAsync(2 ** i * 1_000));
+      }
+    }
+
+    function type() {
+      const field = document.body.appendChild(document.createElement("input"));
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.remove();
+    }
+
+    const signedOut = () =>
+      Response.json({ success: true, authenticated: false });
+    const status = (code: number) => () => new Response("", { status: code });
+    const redirect = () => ({ type: "opaqueredirect", status: 0 }) as Response;
+
+    it("is loaded again when the stream is refused", async () => {
+      await open(signedOut);
+      await refuseStream(3);
+      expect(location.reload).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["is refused", new ApiError(401)],
+      ["is sent to a sign-in page elsewhere", new TypeError("Failed to fetch")],
+      ["gets a sign-in page", new SyntaxError("Unexpected token <")],
+    ])(
+      "is loaded again when a request %s and the stream is open",
+      async (_, error) => {
+        await open(signedOut);
+        await failPoll(error);
+        await failPoll(error);
+        expect(location.reload).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ["a redirect", redirect],
+      ["401", status(401)],
+      ["403", status(403)],
+    ])("is loaded again when a proxy answers %s", async (_, proxy) => {
+      await open(proxy, proxy);
+      await failPoll();
+      expect(location.reload).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not loaded again for a proxy that lets the page through", async () => {
+      await open(status(403));
+      await failPoll();
+      await refuseStream(3);
+      expect(location.reload).not.toHaveBeenCalled();
+    });
+
+    it("is not loaded again right after it was loaded", async () => {
+      await open(status(403), status(403));
+      act(() => cleanup());
+      mount();
+      await failPoll();
+      expect(location.reload).not.toHaveBeenCalled();
+      await act(() => vi.advanceTimersByTimeAsync(PROXY_RELOAD_MS));
+      await failPoll();
+      expect(location.reload).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps what the user typed, and says so until they sign in", async () => {
+      let session = signedOut;
+      await open(() => session());
+      type();
+      await failPoll();
+      await failPoll();
+      expect(location.reload).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledTimes(1);
+      expect(addToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "You are signed out" }),
+      );
+
+      session = () => Response.json({ authenticated: true });
+      window.dispatchEvent(new Event("focus"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(removeToast).toHaveBeenCalledExactlyOnceWith("toast-1");
+
+      session = signedOut;
+      location.pathname = "/library/43";
+      await failPoll();
+      expect(location.reload).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["is not over", () => Response.json({ authenticated: true })],
+      ["could not be checked", status(500)],
+      ["could not be checked, Comicarr is away", status(502)],
+      ["was checked by a proxy", () => new Response("<html>")],
+      [
+        "could not be asked for",
+        () => Promise.reject(new TypeError("Failed to fetch")),
+      ],
+    ])("stays when the session %s", async (_, session) => {
+      await open(session);
+      await failPoll(new TypeError("Failed to fetch"));
+      await refuseStream(3);
+      expect(location.reload).not.toHaveBeenCalled();
+      expect(addToast).not.toHaveBeenCalled();
+    });
+  });
+
   it("keeps asking a proxy whose Comicarr is away", async () => {
     vi.stubGlobal(
       "fetch",
@@ -735,7 +888,118 @@ describe("pages that show an issue", () => {
     act(() => MockEventSource.latest.open());
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(series).toHaveBeenCalledTimes(2);
-    expect(other).toHaveBeenCalledTimes(1);
+    // No event names it, but another device may have changed it meanwhile.
+    expect(other).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a page that loads while something changes", () => {
+  /** A first load whose answers are given by hand. */
+  function load(queryKey: string[]) {
+    const answers: ((data: unknown) => void)[] = [];
+    new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: () => new Promise((resolve) => answers.push(resolve)),
+      staleTime: Infinity,
+    }).subscribe(() => {});
+    return answers;
+  }
+
+  it.each([
+    [["series", "42"], 2],
+    [["issue-detail", "42", "9001"], 2],
+    [["wanted"], 2],
+    [["upcoming"], 2],
+    [["storyArcs", "a"], 2],
+    [["activity", "in-flight"], 2],
+    [["series", "7"], 1],
+    // Asks Comic Vine.
+    [["storyArcs", "a", "missing"], 1],
+  ])("%j is read %d times", async (queryKey, reads) => {
+    const answers = load(queryKey);
+    mount();
+    act(() => MockEventSource.latest.open());
+    for (let event_id = 1; event_id <= 20; event_id += 1) {
+      act(() =>
+        MockEventSource.latest.emit(
+          "activity",
+          narrative({ event_id, parent_series_id: "42" }),
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(200));
+    }
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(answers).toHaveLength(1);
+
+    answers[0]({});
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(answers).toHaveLength(reads);
+  });
+});
+
+describe("a change that no event tells", () => {
+  async function leaveAndReturn(seconds = 6) {
+    await show(true);
+    await act(() => vi.advanceTimersByTimeAsync(seconds * 1_000));
+    await show(false);
+    act(() => MockEventSource.latest.open());
+    await act(() => vi.advanceTimersByTimeAsync(0));
+  }
+  async function open() {
+    serveTimeline([narrative({ event_id: 10 })]);
+    mount();
+    act(() => MockEventSource.latest.open());
+    await act(() => vi.advanceTimersByTimeAsync(0));
+  }
+
+  it("is on the page after a return, without the large or outside reads", async () => {
+    const pages = [
+      ["series", "42"],
+      ["wanted", "50"],
+      ["issue-detail", "42", "9001"],
+      ["upcoming", "current"],
+      ["storyArcs", "a"],
+    ].map((key) => watch(key, {}));
+    const others = [
+      ["series"],
+      ["series", "names"],
+      ["storyArcs", "a", "missing"],
+      ["config"],
+    ].map((key) => watch(key, {}));
+    await open();
+    await leaveAndReturn();
+
+    for (const read of pages) expect(read).toHaveBeenCalledTimes(2);
+    for (const read of others) expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("is read when a page that was left is opened again", async () => {
+    queryClient.setQueryData(["series", "42"], {});
+    await open();
+    await leaveAndReturn();
+    expect(queryClient.getQueryState(["series", "42"])?.isInvalidated).toBe(
+      true,
+    );
+  });
+
+  it("does not overwrite a change that is being saved", async () => {
+    const arc = watch(["storyArcs", "a"], {});
+    await open();
+    void queryClient
+      .getMutationCache()
+      .build(queryClient, { mutationFn: () => new Promise(() => {}) })
+      .execute(undefined);
+    await leaveAndReturn();
+    expect(arc).toHaveBeenCalledTimes(1);
+  });
+
+  it("costs a tab that is switched all the time a read every so often", async () => {
+    const page = watch(["series", "42"], {});
+    await open();
+    for (let i = 0; i < 100; i += 1) await leaveAndReturn(6);
+    const most = ISSUE_REFRESHES + (100 * 6_000) / ISSUE_REFRESH_MS;
+    expect(page.mock.calls.length - 1).toBeGreaterThan(ISSUE_REFRESHES);
+    expect(page.mock.calls.length - 1).toBeLessThanOrEqual(most + 1);
   });
 });
 
@@ -936,17 +1200,15 @@ describe("hidden tab", () => {
     );
   });
 
-  /** A mounted status query that reads these open-trouble counts in turn. */
+  /** A mounted status query: open trouble before the tab was left, and after. */
   function watchAttention(before: number, after: number) {
-    const counts = [before, after];
-    let read = 0;
     const observer = new QueryObserver(queryClient, {
       queryKey: ACTIVITY_STATUS_QUERY_KEY,
       queryFn: () =>
         Promise.resolve({
           in_flight: 0,
           recovery_pending: 0,
-          attention: counts[Math.min(read++, 1)],
+          attention: MockEventSource.instances.length > 1 ? after : before,
         }),
       staleTime: Infinity,
     });

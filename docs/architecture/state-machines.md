@@ -98,7 +98,7 @@ place to look, not as a confirmed bug.
 | `snatched.Status` | Snatched, Downloaded, Post-Processed | An append-only log, not a mutable state: Status is part of the key. |
 | `failed.Status` | Failed, Stopped | Stopped marks a release whose download was stopped under Activity (`downloads/grabs.py`). Readers branch on Good, Retry and Retrysame, which nothing writes. |
 | `ddl_info.status` | Queued, Downloading, Completed, Failed, Manual Review | Compare-and-swap claims sit beside unguarded upserts on the same column. |
-| `importresults.Status` | Not Imported, Possible Duplicate, Imported, NULL | Possible Duplicate has no reader. Readers disagree on case sensitivity. |
+| `importresults.Status` | Not Imported, Possible Duplicate, Imported, NULL | Possible Duplicate is only read for the note in the pick panel. Readers disagree on case sensitivity. |
 | `jobhistory.status` | Waiting, Running, Paused, Error, Queued, Interrupted; also `DispatchState` values and worker heartbeat words | Three vocabularies share one column. See 5.3, scheduler. |
 | `upcoming.Status`, `oneoffhistory.Status`, `provider_searches.active`, `nzblog` row presence | small | None. |
 
@@ -106,12 +106,13 @@ The two registered legacy machines carry the most history:
 
 - `issue_status` is written from about 60 sites. The Wanted-or-Skipped
   decision for a new issue is copied about seven times across the modules split out of
-  the old `importer.py` and `updater.py`. In the weekly upcoming update, any status outside five
-  named ones is rewritten to Skipped, which includes Ignored
+  the old `importer.py` and `updater.py`. The weekly upcoming update leaves Ignored and any
+  issue that a person skipped alone
   (`watchlist_match.upcoming_update`, *read*).
-- `series_status`: Error is written by `snatch_record.no_searchresults` and read back as
-  Loading. The Continuing-or-Ended rule is derived in three places. The
-  series header shows Continuing for a series in Loading or Error
+- `series_status`: no code writes Error any more. Older versions did for a series with an
+  issue number they could not read, and the state is read back as Loading. The
+  Continuing-or-Ended rule is derived in three places. The series header shows
+  Continuing for a series in Loading or Error
   (`frontend/src/pages/SeriesDetailPage.tsx:837-846`, *read*).
 
 ### 5.2 Persisted, modern tables

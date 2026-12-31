@@ -40,13 +40,16 @@ from comicarr.app.core import db, logger, pacing, runtime
 from comicarr.app.core.tables import comics
 from comicarr.app.imports.scanutil import (
     COMIC_EXTENSIONS,
-    find_best_match,
+    differs_by_a_word,
     normalize_title,
     scanned_folder,
     scanned_folders,
 )
 from comicarr.app.metadata import comicinfo
+from comicarr.app.metadata.metron import METRON_ID_PREFIX
+from comicarr.app.series import folder_names
 from comicarr.app.series.add import queue_library_import
+from comicarr.app.series.library_match import FolderClues
 from comicarr.app.series.rescan import rescan_series
 
 COMIC_SCAN_STATUS = None
@@ -64,6 +67,16 @@ COMIC_SCAN_RESULTS = None
 COMIC_SCAN_ID = None
 
 _SCAN_LOCK = threading.Lock()
+
+_COMICVINE_PAGE = 100
+# ComicVine allows 200 requests an hour. Reading on takes none that a folder still
+# needs for its first search, and leaves some to add series with.
+_REQUESTS_WITH_READING_ON = 150
+_MORE_PAGES = 5
+_MAX_CHOICES = 25
+# How many scans searched for the series of a folder and were not certain of it. These
+# folders go last, or a library with many would use up every hour's requests on them.
+_SEARCHED_BEFORE = {}
 
 # Scan payloads reach the browser, so they carry these generic messages. The
 # exception and its traceback go to the server log instead.
@@ -135,14 +148,26 @@ def comicScan(scan_dir=None):
 
         existing_series = _load_existing_series()
         tagged_series = _tagged_series(series_map, existing_series)
+        requests = 0
+        later = []
 
-        for series_key, files in series_map.items():
+        for series_key, files in sorted(series_map.items(), key=lambda item: _SEARCHED_BEFORE.get(item[0], 0)):
             pacing.leave_if_stopping()
             series_name = os.path.basename(series_key)
             COMIC_SCAN_PROGRESS["current_series"] = series_name
 
             try:
-                match_result = _match_series(series_name, files, existing_series, tagged_series.get(series_key))
+                search = []
+                match_result = _match_folder(
+                    series_key, files, existing_series, tagged_series.get(series_key), search, root=comic_dir
+                )
+                requests += bool(search)
+                if search and not _is_settled(match_result):
+                    if series_key in _SEARCHED_BEFORE:
+                        requests += _read_on(match_result, *search, spent=requests)
+                    else:
+                        later.append((series_key, files, match_result, search))
+                    _SEARCHED_BEFORE[series_key] = _SEARCHED_BEFORE.get(series_key, 0) + 1
                 if match_result.get("matched"):
                     match_result["folder"] = scanned_folder(comic_dir, series_key, files)
                 results["scan_results"].append(match_result)
@@ -171,6 +196,15 @@ def comicScan(scan_dir=None):
                 COMIC_SCAN_PROGRESS["errors"].append(_SERIES_SCAN_ERROR)
 
             COMIC_SCAN_PROGRESS["processed_files"] += len(files)
+
+        for series_key, files, match_result, search in later:
+            pacing.leave_if_stopping()
+            was_matched = match_result["matched"]
+            requests += _read_on(match_result, *search, spent=requests)
+            if match_result["matched"] and not was_matched:
+                match_result["folder"] = scanned_folder(comic_dir, series_key, files)
+                results["series_matched"] += 1
+                COMIC_SCAN_PROGRESS["series_matched"] += 1
 
         COMIC_SCAN_ID = str(int(time.time()))
         COMIC_SCAN_RESULTS = results["scan_results"]
@@ -216,6 +250,7 @@ def _collect_series_files(comic_dir):
     comic_dir/Series Name/files.cbz by default, or
     comic_dir/Publisher/Series Name/files.cbz for "$Publisher/$Series".
     A shallower path uses its deepest folder, so a flat library still scans.
+    "DC Comics/Batman (2016)" and "B/Batman (2016)" are read whatever the format.
     Returns dict: {series directory relative to comic_dir: [filepath, ...]}
     """
     series_map = {}
@@ -235,7 +270,10 @@ def _collect_series_files(comic_dir):
                 series_key = _guess_series_from_filename(filename)
             else:
                 components = rel_path.split(os.sep)
-                series_key = os.path.join(*components[: min(depth, len(components) - 1) + 1])
+                level = min(depth, len(components) - 1)
+                if level + 1 < len(components) and folder_names.is_shelf(components[level], components[level + 1]):
+                    level += 1
+                series_key = os.path.join(*components[: level + 1])
 
             if not series_key:
                 logger.fdebug("[COMIC-SCAN] Could not determine series for: %s" % filepath)
@@ -340,12 +378,96 @@ def _reconcile_existing_series(existing_series, files):
         if changed_location:
             db.upsert("comics", {"ComicLocation": previous_location}, {"ComicID": comic_id})
         raise
+    # The scan can come to another folder of this series.
+    existing_series["ComicLocation"] = scanned_location
+
+
+def _is_below(path, folder):
+    """Whether ``path`` is ``folder`` or in it."""
+    return os.path.join(os.path.realpath(path), "").startswith(os.path.join(os.path.realpath(folder), ""))
+
+
+def _is_kept_elsewhere(existing, files):
+    """Whether a series of the library has a folder of its own that does not hold ``files``."""
+    location = existing.get("ComicLocation")
+    if not location or not os.path.isdir(location):
+        return False
+    return not _is_below(_series_directory(files), location)
+
+
+def _has_comics(folder):
+    return any(name.lower().endswith(COMIC_EXTENSIONS) for _, _, names in os.walk(folder) for name in names)
+
+
+def _is_of_another_year(existing, series_name, files):
+    """Whether files that are not in the folder of this series begin with an issue of another year."""
+    year = str(existing.get("ComicYear") or "")
+    if os.path.normpath(existing.get("ComicLocation") or "") == _series_directory(files) or not year.isdecimal():
+        return False
+    began = FolderClues(series_name, None, files).began
+    return bool(began) and abs(began - int(year)) > 1
+
+
+def _keeps_its_folder(existing, series_name, files, root):
+    """Whether a series with comics in its own folder stays there when the scan finds it in ``files`` too.
+
+    Not when this scan does not see its folder, as after the library was copied,
+    when the folder is a part of the scanned one, or when only the scanned one has the year.
+    """
+    location = existing["ComicLocation"]
+    year = _split_trailing_year(series_name)[1]
+    return bool(
+        root
+        and _is_below(location, root)
+        and not _is_below(location, _series_directory(files))
+        and (not year or year == _split_trailing_year(os.path.basename(os.path.normpath(location)))[1])
+    )
+
+
+def _match_folder(series_key, files, existing_series, tagged=None, search=None, root=None):
+    """``_match_series`` for a folder, also when its name is not "Series" or "Series (Year)".
+
+    A name that has to be read, and a series below a publisher or a letter,
+    only count with a ComicVine series of the same title and year. Without one
+    the folder is searched for by its whole name, if that can be a title.
+    """
+    series_name = os.path.basename(series_key)
+    name, certain = folder_names.read_name(series_name, files)
+    on_shelf = series_key.count(os.sep) > _series_folder_depth()
+    if not on_shelf and (name == series_name or _find_existing_series(series_name, existing_series)):
+        return _match_series(series_name, files, existing_series, tagged, search, root)
+
+    result = {
+        "series_name": series_name,
+        "file_count": len(files),
+        "matched": False,
+        "already_in_library": False,
+        "match": None,
+    }
+    existing = _find_existing_series(name, existing_series)
+    if existing and _is_kept_elsewhere(existing, files):
+        logger.info("[COMIC-SCAN] The series of '%s' has another folder in the library" % series_name)
+    else:
+        result = _match_series(name, files, existing_series, tagged, search, root)
+        result["series_name"] = series_name
+        if result.get("reconciled") or result.get("error"):
+            return result
+        title, year = _split_trailing_year(name)
+        match = result["match"]
+        if match and str(match["year"]) == year and not differs_by_a_word(title, match["name"]):
+            return result
+        result["matched"], result["match"] = False, None
+    if not certain and not on_shelf:
+        whole_search = []
+        whole = _match_series(series_name, files, existing_series, search=whole_search)
+        if whole["matched"] or whole.get("error"):
+            if search is not None:
+                search[:] = whole_search
+            return whole
+    return result
 
 
 _COMICVINE_BATCH = 100
-_MAX_COMICINFO_BYTES = 1024 * 1024
-# How Comicarr, Mylar3, ComicTagger and ComicRack write the issue's ComicVine id in Notes and Web.
-_TAGGED_ISSUE_ID = re.compile(r"\[(?:Issue ID |CVDB)([0-9]{1,10})\]|/4000-([0-9]{1,10})")
 
 
 def _tagged_issue_id(title, files):
@@ -359,26 +481,13 @@ def _tagged_issue_id(title, files):
     try:
         # Annuals, specials and collected editions usually sort to an end.
         with zipfile.ZipFile(cbz[len(cbz) // 2]) as archive:
-            member = next(
-                (m for m in archive.infolist() if m.filename.lower() == comicinfo.COMICINFO_MEMBER.lower()), None
-            )
-            # zipfile unpacks the other methods without a limit on the size.
-            if member is None or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                return None
-            with archive.open(member) as source:
-                # A longer file is cut off here, so it does not parse and gives no tags.
-                tags = comicinfo.parse_comicinfo(source.read(_MAX_COMICINFO_BYTES)).fields
+            tags = comicinfo.zip_fields(archive)
     except Exception as e:
         logger.fdebug("[COMIC-SCAN] Could not read the tags of a file in '%s': %s" % (title, e))
         return None
     if normalize_title(tags.get("Series", "")) != normalize_title(title):
         return None
-    text = "%s %s" % (tags.get("Notes", ""), tags.get("Web", ""))
-    if "comicvine" not in text.lower().replace(" ", ""):
-        # "[Issue ID n]" is also how ComicTagger writes a Metron id.
-        return None
-    ids = {notes_id or web_id for notes_id, web_id in _TAGGED_ISSUE_ID.findall(text)}
-    return ids.pop() if len(ids) == 1 else None
+    return comicinfo.comicvine_issue_id(tags)
 
 
 def _is_tagged_series(title, year, files, row):
@@ -410,7 +519,7 @@ def _tagged_series(series_map, existing_series):
     tagged = []
     for series_key, files in series_map.items():
         pacing.leave_if_stopping()
-        series_name = os.path.basename(series_key)
+        series_name, _certain = folder_names.read_name(os.path.basename(series_key), files)
         title, year = _split_trailing_year(series_name)
         if year and not _find_existing_series(series_name, existing_series):
             COMIC_SCAN_PROGRESS["current_series"] = series_name
@@ -434,7 +543,9 @@ def _tagged_series(series_map, existing_series):
                 break
             for series_key, issue_id in batch:
                 row = rows.get(series_ids.get(issue_id))
-                title, year = _split_trailing_year(os.path.basename(series_key))
+                title, year = _split_trailing_year(
+                    folder_names.read_name(os.path.basename(series_key), series_map[series_key])[0]
+                )
                 if _is_tagged_series(title, year, series_map[series_key], row):
                     matches[series_key] = row
         except Exception as e:
@@ -443,9 +554,9 @@ def _tagged_series(series_map, existing_series):
     return matches
 
 
-def _match_entry(series, confidence):
+def _match_entry(series, confidence, is_certain=True):
     """What the scan results show of a ComicVine series."""
-    return {
+    entry = {
         "comicid": series.get("comicid"),
         "name": series.get("name", ""),
         "year": series.get("comicyear", ""),
@@ -454,12 +565,136 @@ def _match_entry(series, confidence):
         "image": series.get("comicthumb") or series.get("comicimage"),
         "confidence": confidence,
     }
+    if not is_certain:
+        entry["unsure"] = True
+    return entry
 
 
-def _match_series(series_name, files, existing_series, tagged=None):
+_CHOICE_FIELDS = (
+    ("comicid", "comicid"),
+    ("name", "name"),
+    ("year", "comicyear"),
+    ("publisher", "publisher"),
+    ("issues", "issues"),
+)
+
+
+def _is_settled(result):
+    return result["matched"] and not result["match"].get("unsure")
+
+
+def _judge(result, clues, rows, is_all):
+    """Put the best of the rows of a search into the result of its folder."""
+    certain = clues.certain_match(rows, is_all)
+    best, confidence = (certain, 100) if certain else clues.likely_match(rows)
+    if best:
+        result["matched"] = True
+        result["match"] = _match_entry(best, confidence, is_certain=bool(certain))
+    result.pop("choices", None)
+    choices = [] if certain else clues.choices(rows)[:_MAX_CHOICES]
+    if len(choices) > 1:
+        # The page offers these instead of the match, which is the first of them.
+        result["choices"] = [{field: row.get(name) for field, name in _CHOICE_FIELDS} for row in choices]
+
+
+def _is_series(existing, choice):
+    """Whether a result of the search is this series of the library."""
+    comicid = str(choice["comicid"])
+    # Metron has ids of its own.
+    return comicid == existing["ComicID"] or (
+        comicid.startswith(METRON_ID_PREFIX) and str(choice["year"]) == str(existing["ComicYear"])
+    )
+
+
+def _leave_out(result, existing):
+    """Do not offer a series that the library has in another folder."""
+    choices = [choice for choice in result.pop("choices", ()) if not _is_series(existing, choice)]
+    if result["matched"] and _is_series(existing, result["match"]):
+        result["matched"] = bool(choices)
+        result["match"] = {**result["match"], **choices[0], "image": None} if choices else None
+    if len(choices) > 1:
+        result["choices"] = choices
+
+
+def _reconciled(result, existing, files, is_kept=False):
+    """The result of a folder whose series is in the library."""
+    if is_kept:
+        # Its folder is read last, so that an issue in both is Downloaded.
+        rescan_series(existing["ComicID"], archive=_series_directory(files))
+        rescan_series(existing["ComicID"])
+        logger.info("[COMIC-SCAN] '%s' keeps its folder %s" % (result["series_name"], existing["ComicLocation"]))
+    else:
+        _reconcile_existing_series(existing, files)
+    result.update(
+        matched=False, match=None, already_in_library=True, existing_comic_id=existing["ComicID"], reconciled=True
+    )
+    logger.info("[COMIC-SCAN] Reconciled existing series '%s'" % result["series_name"])
+    return result
+
+
+def _newest_year(rows):
+    """About the year in which ComicVine got these series. A few can have a later year by mistake."""
+    years = sorted((int(row["comicyear"]) for row in rows if str(row["comicyear"]).isdecimal()), reverse=True)
+    return years[min(4, len(years) - 1)] if years else 0
+
+
+def _read_on(result, clues, rows, seen, total, spent):
+    """Look for the series of a folder in the rest of its search results. Returns how many requests that took.
+
+    A well-known title has thousands. They are in the order in which ComicVine
+    got them, so the year of the folder tells where to look: each request halves
+    the pages that are left. ``spent`` is how many requests this scan made before.
+    """
+    from comicarr.app.search import mb
+
+    requests = 0
+    if not clues.can_be_settled or mb.provider_of_series_search() == "metron":
+        return requests
+    COMIC_SCAN_PROGRESS["current_series"] = result["series_name"]
+    first, last = 1, (total - 1) // _COMICVINE_PAGE
+    while (
+        first <= last
+        and requests < _MORE_PAGES
+        and spent + requests < _REQUESTS_WITH_READING_ON
+        and not _is_settled(result)
+    ):
+        page = (first + last) // 2
+        requests += 1
+        try:
+            found = mb.findComic(
+                clues.title,
+                "series",
+                issue=None,
+                limit=_COMICVINE_PAGE,
+                offset=page * _COMICVINE_PAGE,
+                sort="id:asc",
+                strict=True,
+                plain=True,
+            )["results"]
+            seen.update(row["comicid"] for row in found)
+            rows.extend(clues.same_title(found))
+            if rows:
+                _judge(result, clues, rows, is_all=len(seen) >= total)
+        except mb.ComicVineRefused as e:
+            logger.warn("[COMIC-SCAN] ComicVine refused to go on with '%s': %s" % (clues.title, e))
+            # Enough for no other folder to read on in this scan.
+            return _REQUESTS_WITH_READING_ON
+        except Exception as e:
+            logger.warn("[COMIC-SCAN] Could not read on for '%s': %s" % (clues.title, e))
+            break
+        if _newest_year(found) < clues.began:
+            first = page + 1
+        else:
+            last = page - 1
+    return requests
+
+
+def _match_series(series_name, files, existing_series, tagged=None, search=None, root=None):
     """Match a series folder against ComicVine and return structured result.
 
     ``tagged`` is the ComicVine series its files are tagged with, when known.
+    ``search`` is a list that takes what ``_read_on`` needs, when ComicVine answered a search.
+    ``root`` is the folder that is scanned.
     """
     from comicarr.app.search import mb
 
@@ -471,14 +706,24 @@ def _match_series(series_name, files, existing_series, tagged=None):
         "match": None,
     }
 
+    # A "Series (2016)" folder searches ComicVine for "Series"; the year
+    # then picks between volumes that share the title.
+    search_title, folder_year = _split_trailing_year(series_name)
     existing = _find_existing_series(series_name, existing_series)
+    if not existing and not folder_year:
+        # With several runs in the library, the folder is that of the one that has it.
+        located = [
+            series
+            for series in existing_series.get(normalize_title(series_name), ())
+            if series.get("ComicLocation") and os.path.normpath(series["ComicLocation"]) == _series_directory(files)
+        ]
+        existing = located[0] if len(located) == 1 else None
     if existing:
-        _reconcile_existing_series(existing, files)
-        result["already_in_library"] = True
-        result["existing_comic_id"] = existing["ComicID"]
-        result["reconciled"] = True
-        logger.info("[COMIC-SCAN] Reconciled existing series '%s'" % series_name)
-        return result
+        has_own = _is_kept_elsewhere(existing, files) and _has_comics(existing["ComicLocation"])
+        is_kept = has_own and _keeps_its_folder(existing, series_name, files, root)
+        # Without a year in its name, another folder can hold another run of the title. The search tells.
+        if folder_year or not (has_own or _is_of_another_year(existing, series_name, files)):
+            return _reconciled(result, existing, files, is_kept)
 
     if tagged:
         logger.info("[COMIC-SCAN] The tags in '%s' name ComicVine series %s" % (series_name, tagged["comicid"]))
@@ -486,20 +731,20 @@ def _match_series(series_name, files, existing_series, tagged=None):
         result["match"] = _match_entry(tagged, 100)
         return result
 
-    # A "Series (2016)" folder searches ComicVine for "Series"; the year
-    # then picks between volumes that share the title.
-    search_title, folder_year = _split_trailing_year(series_name)
     if _REFUSED_ERROR in COMIC_SCAN_PROGRESS["errors"]:
         # ComicVine refused an earlier search of this scan, and its limit is counted by the hour.
         return _not_checked(result)
     logger.info("[COMIC-SCAN] Searching ComicVine for: %s" % search_title)
+    # Metron's results are read to the end for every search.
+    limit = 10000 if mb.provider_of_series_search() == "metron" else _COMICVINE_PAGE
     try:
         search_results = mb.findComic(
             search_title,
             "series",
             issue=None,
-            limit=5,
+            limit=limit,
             strict=True,
+            plain=True,
         )
     except mb.ComicVineRefused as e:
         logger.warn("[COMIC-SCAN] ComicVine refused the search for '%s': %s" % (series_name, e))
@@ -509,54 +754,68 @@ def _match_series(series_name, files, existing_series, tagged=None):
         result["error"] = "ComicVine search failed. See the server log for details."
         return result
 
-    if not search_results:
+    if (search_results or {}).get("error"):
+        # Metron did not answer, which is not the same as no match.
+        result["error"] = search_results["error"]
+        return result
+
+    comic_list = (search_results or {}).get("results", [])
+    total = (search_results or {}).get("pagination", {}).get("total", len(comic_list))
+    clues = FolderClues(search_title, folder_year, files)
+    _judge(result, clues, comic_list, is_all=total <= limit)
+    if search is not None:
+        search += [clues, clues.same_title(comic_list), {row["comicid"] for row in comic_list}, total]
+
+    if existing:
+        if _is_settled(result) and _is_series(existing, result["match"]):
+            return _reconciled(result, existing, files, is_kept)
+        _leave_out(result, existing)
+        if search:
+            # Reading on would offer it again.
+            search[-1] = 0
+    match = result["match"]
+    if not match:
         logger.info("[COMIC-SCAN] No match found for: %s" % series_name)
-        return result
-
-    if isinstance(search_results, dict):
-        comic_list = search_results.get("results", [])
-    elif isinstance(search_results, list):
-        comic_list = search_results
-    else:
-        logger.info("[COMIC-SCAN] No match found for: %s" % series_name)
-        return result
-
-    if not comic_list:
-        logger.info("[COMIC-SCAN] No match found for: %s" % series_name)
-        return result
-
-    if folder_year:
-        comic_list = sorted(comic_list, key=lambda candidate: str(candidate.get("comicyear") or "") != folder_year)
-
-    best_match, best_score = find_best_match(search_title, comic_list)
-
-    if not best_match or best_score < 0.5:
-        logger.info("[COMIC-SCAN] No confident match for '%s' (best score: %.1f%%)" % (series_name, best_score * 100))
-        return result
-
-    confidence = int(best_score * 100)
-    result["matched"] = True
-    result["match"] = _match_entry(best_match, confidence)
-
-    if best_score < 1.0:
-        logger.info(
-            "[COMIC-SCAN] Fuzzy match for '%s' -> '%s' (%d%%)" % (series_name, best_match.get("name", ""), confidence)
-        )
     else:
         logger.info(
-            "[COMIC-SCAN] Matched '%s' to ComicVine: %s (%s)"
-            % (series_name, best_match.get("name", ""), best_match.get("comicid"))
+            "[COMIC-SCAN] %s '%s' to ComicVine: %s (%s, %s)"
+            % (
+                "Matched" if _is_settled(result) else "Not certain, matched",
+                series_name,
+                match["name"],
+                match["year"],
+                match["comicid"],
+            )
         )
 
     return result
 
 
-def import_selected_series(selected_ids, scan_id):
+def _with_choices(results, folders):
+    """The scan results with the series that a person chose for a folder as its match.
+
+    ``folders`` gives the folder of each chosen series, "" for loose files. None when the scan did
+    not offer it for that folder.
+    """
+    results = [dict(result) for result in results]
+    for series_id, folder in folders.items():
+        for result in results:
+            choice = next((row for row in result.get("choices", ()) if row["comicid"] == series_id), None)
+            if choice and (result.get("folder") or "") == folder:
+                result["match"] = choice
+                break
+        else:
+            return None
+    return results
+
+
+def import_selected_series(selected_ids, scan_id, chosen_folders=None):
     """Import user-selected series from scan results.
 
     Args:
         selected_ids: List of ComicVine IDs to import
         scan_id: Timestamp of the scan these results came from
+        chosen_folders: The folder of each selected series that a person chose instead of the match
 
     Queues them for the mass-add worker and returns how many were queued.
     """
@@ -575,6 +834,9 @@ def import_selected_series(selected_ids, scan_id):
     results = COMIC_SCAN_RESULTS
     if not results:
         return {"success": False, "error": "No scan results available"}
+    results = _with_choices(results, chosen_folders or {})
+    if results is None:
+        return {"success": False, "error": "Some selected series are not in the scan results"}
 
     matches = {r["match"]["comicid"]: r["match"] for r in results if r.get("matched") and r.get("match")}
     folders = scanned_folders(results)

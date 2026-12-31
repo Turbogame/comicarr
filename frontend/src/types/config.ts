@@ -26,7 +26,10 @@ export interface NewznabProvider extends SearchProviderFields {
 
 /** Sanitized Torznab provider configuration. No `rss_uid` — enforced by
  *  `SearchProvider` on the server. */
-export type TorznabProvider = SearchProviderFields;
+export interface TorznabProvider extends SearchProviderFields {
+  /** A release with fewer seeders is rejected; 0 rejects none. */
+  minimum_seeders: number;
+}
 
 export interface SearchProviderGroup<T extends SearchProviderFields> {
   enabled: boolean;

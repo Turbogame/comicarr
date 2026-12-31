@@ -92,8 +92,11 @@ class ConfigKey:
         return (self.type, self.section, copy.copy(self.default))
 
 
+# What an empty IGNORE_SEARCH_WORDS becomes, from Mylar3. No page shows or changes it.
+DEFAULT_IGNORED_SEARCH_WORDS = (".exe", ".iso", "pdf-xpost", "pdf", "ebook")
+
 _KEYS: tuple[ConfigKey, ...] = (
-    ConfigKey("CONFIG_VERSION", int, "General", 19),
+    ConfigKey("CONFIG_VERSION", int, "General", 20),
     ConfigKey("MINIMAL_INI", bool, "General", False),
     ConfigKey("CACHE_DIR", str, "General", None, readable=True),
     ConfigKey("REFRESH_CACHE", int, "General", 7),
@@ -135,6 +138,15 @@ _KEYS: tuple[ConfigKey, ...] = (
     ConfigKey("SNATCHED_HAVETOTAL", bool, "General", False),
     ConfigKey("FAILED_DOWNLOAD_HANDLING", bool, "General", False),
     ConfigKey("FAILED_AUTO", bool, "General", False),
+    ConfigKey(
+        "RETRY_FAILED_DOWNLOADS",
+        bool,
+        "General",
+        True,
+        readable=True,
+        writable=True,
+        note="Search for another release when a Usenet download fails; no effect with FAILED_DOWNLOAD_HANDLING on.",
+    ),
     ConfigKey("PREFERRED_QUALITY", int, "General", 0, readable=True, writable=True),
     ConfigKey("IGNORE_SEARCH_WORDS", str, "General", []),
     ConfigKey("USE_MINSIZE", bool, "General", False, readable=True, writable=True),
@@ -162,7 +174,9 @@ _KEYS: tuple[ConfigKey, ...] = (
     ConfigKey("BACKUP_LOCATION", str, "General", None),
     ConfigKey("BACKUP_RETENTION", int, "General", 4),
     ConfigKey("MIGRATION_DISMISSED", bool, "General", False, writable=True),
+    ConfigKey("HIDDEN_NEW_RUNS", str, "General", None),
     ConfigKey("ACQUISITION_MAINTENANCE", bool, "General", False),
+    ConfigKey("NOTIFY_NEEDS_YOU", bool, "General", True, readable=True, writable=True),
     ConfigKey("BACKFILL_LENGTH", int, "General", 8),
     ConfigKey("BACKFILL_TIMESPAN", int, "General", 10),
     ConfigKey("PROBLEM_DATES", str, "General", []),
@@ -373,7 +387,7 @@ _KEYS: tuple[ConfigKey, ...] = (
     ),
     ConfigKey("MANUAL_PP_FOLDER", str, "PostProcess", None),
     ConfigKey("PROVIDER_ORDER", str, "Providers", None),
-    ConfigKey("USENET_RETENTION", int, "Providers", 3500, readable=True, writable=True, minimum=1),
+    ConfigKey("USENET_RETENTION", int, "Providers", 0, readable=True, writable=True, minimum=0),
     ConfigKey("NZB_DOWNLOADER", int, "Client", 3, readable=True, writable=True),
     ConfigKey("TORRENT_DOWNLOADER", int, "Client", 0, readable=True, writable=True),
     ConfigKey("SAB_HOST", str, "SABnzbd", None, readable=True, writable=True),
@@ -404,6 +418,13 @@ _KEYS: tuple[ConfigKey, ...] = (
     ConfigKey("EXTRA_NEWZNABS", str, "Newznab", "", provider_extra=True),
     ConfigKey("ENABLE_TORZNAB", bool, "Torznab", False),
     ConfigKey("EXTRA_TORZNABS", str, "Torznab", "", provider_extra=True),
+    ConfigKey(
+        "TORZNAB_MINIMUM_SEEDERS",
+        str,
+        "Torznab",
+        "",
+        note="'<key of name and address>:<minimum>, ...'. Not in EXTRA_TORZNABS: an older version refuses longer entries.",
+    ),
     ConfigKey("TORZNAB_NAME", str, "Torznab", None),
     ConfigKey("TORZNAB_HOST", str, "Torznab", None),
     ConfigKey("TORZNAB_APIKEY", str, "Torznab", None),
@@ -413,6 +434,7 @@ _KEYS: tuple[ConfigKey, ...] = (
     ConfigKey("PROWLARR_HOST", str, "Prowlarr", None, readable=True, writable=True),
     ConfigKey("PROWLARR_APIKEY", str, "Prowlarr", None, writable=True),
     ConfigKey("PROWLARR_CATEGORIES", str, "Prowlarr", "7030", readable=True, writable=True),
+    ConfigKey("PROWLARR_MINIMUM_SEEDERS", int, "Prowlarr", 0, readable=True, writable=True, minimum=0),
     ConfigKey("PROWLARR_VERIFY", bool, "Prowlarr", True, readable=True, writable=True),
     ConfigKey("PROWLARR_USENET", bool, "Prowlarr", False, readable=True, writable=True),
     ConfigKey("EXPERIMENTAL", bool, "Experimental", False),

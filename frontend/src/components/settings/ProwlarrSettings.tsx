@@ -5,6 +5,7 @@ import { CheckCircle2, Loader2, XCircle, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Callout } from "@/components/ui/callout";
 import { apiRequest } from "@/lib/api";
+import { minimumSeedersHelp } from "@/lib/settingValues";
 import { SettingGroup } from "./SettingGroup";
 import { SettingField } from "./SettingField";
 import type {
@@ -23,6 +24,7 @@ interface ProwlarrTestResult {
 interface ProwlarrSettingsProps {
   config: ReadableConfig;
   formData: SettingsFormData;
+  errors?: Record<string, string>;
   onChange: <K extends keyof WritableConfig>(
     key: K,
     value: NonNullable<WritableConfig[K]>,
@@ -45,6 +47,7 @@ function resultMessage(result: ProwlarrTestResult): string {
 export function ProwlarrSettings({
   config,
   formData,
+  errors,
   onChange,
 }: ProwlarrSettingsProps) {
   const [isTesting, setIsTesting] = useState(false);
@@ -148,6 +151,15 @@ export function ProwlarrSettings({
         onChange={(value) => onChange("prowlarr_categories", value)}
         placeholder="7030"
         helpText={t`Newznab category numbers, separated by commas. 7030 is comics; add 7010 for magazines.`}
+      />
+      <SettingField
+        label={t`Minimum seeders`}
+        type="number"
+        min={0}
+        value={formData.prowlarr_minimum_seeders}
+        onChange={(value) => onChange("prowlarr_minimum_seeders", value)}
+        helpText={minimumSeedersHelp()}
+        error={errors?.prowlarr_minimum_seeders}
       />
       <SettingField
         label={t`Verify Prowlarr TLS certificate`}

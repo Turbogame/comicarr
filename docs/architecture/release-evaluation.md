@@ -31,14 +31,25 @@ asks different addresses at the same time. `interactive._collect` joins the
 results in provider order, so the list is the one a single search would build, and
 publishes them while others are still being asked. A published row keeps its id
 and place and is never rewritten, so a grab can claim it at any time. Providers on
-one address are asked by one worker, in provider order, and
-`interactive._address_turns` holds a lock per address for a whole pass, across
+one address are asked by one worker, in provider order. The indexers of one
+Prowlarr or Jackett have a path each, which counts as an address of its own
+(`providers.provider_address`), and all searches together ask four of them at a
+time. `interactive._address_turns` holds a lock per address for a whole pass, across
 searches and grabs, so cooldowns and last-request times are read after the
 previous pass wrote them. A pass waits 30 seconds at most and then goes ahead,
 and a search that finds three others under way asks two addresses at a time, so a
 provider that hangs holds up neither later searches nor a grab. A search that
-expired or was started again asks no further provider. A series search covers up to eight items and still asks
-one provider at a time, so that no provider gets those searches back to back.
+expired or was started again asks no further provider.
+
+A series search covers up to eight items and asks one provider at a time, item
+after item, so that no provider gets those searches back to back: an indexer that
+limits its request rate would refuse the later ones. It publishes after each
+answer. A later item can add coverage to a release or improve its verdict, so the
+unclaimed rows are written again each time. A row keeps its id, unless it is now
+refused for another reason than the one an override was offered for. A grab claims
+the row by its fingerprint. Two series searches take turns item by item. Closing
+the review (`DELETE /api/search/interactive/{session_id}`) expires a session that
+still runs, and the search asks no further provider.
 
 The searched item and eligible items supplied to a series review let evaluation
 compute `satisfies`. Series aggregation merges and ranks those results without
@@ -70,11 +81,47 @@ raises it when selection is requested. Failed batches do not publish partial
 review results. GetComics review retains structured errors and continues, as
 the previous collect-all path did.
 
+A torrent with fewer seeders than the minimum of its indexer is rejected as
+`rejected.too_few_seeders`. The number is `PROWLARR_MINIMUM_SEEDERS` for Prowlarr
+itself and otherwise in `TORZNAB_MINIMUM_SEEDERS`, by the name and address of the
+indexer. It is not a field of `EXTRA_TORZNABS`, because an older version refuses
+longer entries and does not start. The check comes last, so it is the reason only of
+a release that is otherwise right, and a rejected pack registers no claims. Beside
+another reason that a person can override it is listed second. A missing or negative
+number counts as unknown and passes. The release that a person chose is not checked
+again, because the grab searches once more and the number may have changed.
+
+An automatic search sets accepted torrents aside whose indexer says "0 seeders"
+(`EvaluationSession.without_unshared`). It offers them for handoff when no
+provider had anything else. The verdict is not affected, and a missing number
+counts as unknown. While no Usenet retention is set, Usenet posts older than 3500
+days come last in the same way, because not every server still has them. An
+indexer may give the day it listed a post as its date. So the posts of an issue
+that came out more than 3500 days ago all come last, the newer dates first. They
+wait while the last five Usenet downloads failed (`next_release.only_usenet_failures`). Once
+only Usenet indexers are left to ask and nothing better was found, the first such
+post is taken at once: no other answer could come before it.
+
+It does the same with a release whose title says that it is in another language
+(`_release_title.other_language`), and offers it before a torrent without seeders.
+Only a tag that holds nothing but languages counts, or a word in capitals after the
+number of a scene name. The languages in `MANGADEX_LANGUAGES`, and those of the
+series title, are not other languages. An issue that only has such a release costs
+the requests of a search that finds nothing, once, because it is taken then. The
+RSS job takes such releases as they come.
+
 Pack membership currently registers queue-suppression claims during evaluation,
 before handoff. The private adapter preserves that timing, but leaves the claims
 of a pack that is already queued for download. Moving claims to
 handoff, changing duplicate scope, freezing a configuration snapshot, or changing
 matching rules would be separate behavior changes.
+
+The eBook of a comic ("...HYBRID.COMIC.eBook-GRP", `_release_title.is_comic_ebook`)
+waits like a torrent without seeders, because it is mostly a PDF. While
+`IGNORE_SEARCH_WORDS` is the default list, its "ebook" refuses neither that nor words
+like "Sourcebook": it is there for novels. In a list that somebody changed, it refuses
+every title with these letters. A feed entry is still refused, so that the search can
+first look for another copy.
 
 A pack of single issues whose years belong to another run is rejected as
 `rejected.year_mismatch` and registers no claims. A pack that also lacks the wanted
@@ -83,6 +130,30 @@ issue is rejected as `rejected.pack_issue_absent`, as before.
 The grab of a series review evaluates a pack again for an issue whose search accepted
 it, because the years can differ for the other items in `satisfies`. If the pack was
 only accepted for an item it doesn't list, such as an annual, it uses the first one.
+
+A search for one manga chapter reads titles that name their chapter ("Series Ch. 23",
+"[Group] Series - c023", "Series v03 c023") with `manga_parser.chapter_release`, which
+an import uses too; the filename parser reads all others. The queries "Series c023" and "Series chapter 023" are
+judged against the series name, so Automatic search, RSS and Interactive search give the
+same verdict. A volume in the title must be the chapter's own volume, and a title with
+another number between the name and the chapter ("Series 2 c023") is another series.
+
+The series type decides whether an issue or a book is accepted, and it comes from
+`metadata/series_type.py` at every add and refresh. A series with one listed issue
+and a volume number counts as a book. With a number above 1 that is not so in its
+start year and up to March of the next: "Volume 8" also names a new run whose
+second issue is not listed yet. There the text or the name of the first issue has to say that it is a book.
+
+ComicVine lists many books as a series of their own, "Series: Name" with one issue,
+while their releases are called "Series v02 - Name". For a TPB, HC or GN with
+exactly one issue the volume number is left out of such a name before it is read.
+`library/book_names.py` decides this for the search, the import of a known download
+and the rescan. The words around the number must be the whole series name, and a
+volume number on record must be the same. The year still has to fit.
+
+A search for annual 1 or a one-shot also asks for the name alone. It accepts only
+number 1 or a name without a number ("Annual 1998" and "Annual 98 (1998)" count as
+that), and a stated v1 doesn't excuse the year of an older annual or one-shot.
 
 Provider progress callbacks remain in `progress.py`; they carry only completion
 and failure updates. They do not carry evaluations or determine review mode.

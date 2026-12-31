@@ -88,6 +88,54 @@ describe("HealthBand", () => {
     expect(screen.getByText("2 of 2 indexers responding")).toBeTruthy();
   });
 
+  it("says when finished torrents would never be imported", async () => {
+    const torrent = { enabled: true, ready: true, downstream: "qbittorrent" };
+    installHealth({
+      ...healthyPayload,
+      routes: { torrent: { ...torrent, imports_finished: false } },
+    });
+    installConfig(1440);
+
+    renderMinimal(<HealthBand />);
+
+    expect((await band()).getAttribute("data-tone")).toBe("degraded");
+    expect(
+      screen.getByText(/^Finished torrents are not imported: no completed/),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByRole("link", { name: "open download clients" })
+        .getAttribute("href"),
+    ).toBe("/settings?section=clients");
+  });
+
+  it.each([
+    [
+      { ready: false, path_ready: false, imports_finished: false },
+      "Finished Usenet downloads are not imported: no completed downloads folder is set",
+    ],
+    [
+      { ready: true, path_ready: false, imports_finished: true },
+      "The completed downloads folder cannot be read, so finished Usenet downloads may not be imported",
+    ],
+    [{ ready: true, path_ready: null, imports_finished: true }, null],
+    [{ ready: true, path_ready: true, imports_finished: true }, null],
+  ])("warns when a Usenet download has no folder: %o", async (nzb, text) => {
+    installHealth({
+      ...healthyPayload,
+      routes: { nzb: { enabled: true, downstream: "sabnzbd", ...nzb } },
+    });
+    installConfig(1440);
+
+    renderMinimal(<HealthBand />);
+
+    await band();
+    const warnings = screen
+      .queryAllByText(/completed downloads folder/)
+      .map((row) => row.textContent);
+    expect(warnings).toEqual(text ? [text] : []);
+  });
+
   it("links a blocked route to where it is fixed", async () => {
     installHealth({
       ...healthyPayload,
@@ -175,5 +223,22 @@ describe("HealthBand", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("health-band-loading")).toBeNull(),
     );
+  });
+
+  it("asks for the disk when the library folder is empty", async () => {
+    installHealth({
+      ...healthyPayload,
+      missing_libraries: ["/comics", "/manga"],
+    });
+    installConfig(1440);
+
+    renderMinimal(<HealthBand />);
+
+    expect((await band()).getAttribute("data-tone")).toBe("blocked");
+    expect(
+      screen.getByText(
+        /^The library folder looks empty\. Is the disk connected\?.*: \/comics and \/manga\..*put any file or folder in it\.$/,
+      ),
+    ).toBeTruthy();
   });
 });

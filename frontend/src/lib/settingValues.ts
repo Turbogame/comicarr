@@ -33,8 +33,10 @@ function belowMinimum(field: MinimumField, minimum: number): string {
       return t`Database update interval must be ${ph({ minimum })} minutes or more.`;
     case "ai_rpm_limit":
       return t`Requests per minute must be ${ph({ minimum })} or more.`;
+    case "prowlarr_minimum_seeders":
+      return t`Minimum seeders must be ${ph({ minimum })} or more.`;
     case "usenet_retention":
-      return t`Usenet retention must be ${ph({ minimum })} day or more.`;
+      return t`Usenet retention must be ${ph({ minimum })} days or more.`;
   }
 }
 
@@ -43,6 +45,10 @@ export function minimumHint(field: MinimumField): string {
   const minimum = CONFIG_MINIMUMS[field];
   return t`Minimum ${ph({ minimum })}.`;
 }
+
+/** Said below the same field of each torrent indexer and of Prowlarr. */
+export const minimumSeedersHelp = () =>
+  t`Releases with fewer seeders are rejected. 0 rejects none. A release without a number is never rejected.`;
 
 /** The message for a refusal, or null for a code this page doesn't know. */
 export function settingRefusalMessage(refusal: SettingRefusal): string | null {

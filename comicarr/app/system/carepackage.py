@@ -315,6 +315,8 @@ class carePackage(object):
                 cleaned_entries.append(tuple(cleaned))
 
             tmpconfig.set(section, option, config_module.serialize_provider_extras(cleaned_entries))
+        # Its keys are digests of name and address, which would confirm a guessed address beside the name.
+        tmpconfig.remove_option("Torznab", "torznab_minimum_seeders")
         try:
             with codecs.open(self.cleanpath, encoding="utf8", mode="w+") as tmp_configfile:
                 tmpconfig.write(tmp_configfile)

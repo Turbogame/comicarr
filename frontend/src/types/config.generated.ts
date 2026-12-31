@@ -20,12 +20,14 @@ export interface ReadableConfig {
   zero_level?: boolean;
   zero_level_n?: string;
   lowercase_filenames?: boolean;
+  retry_failed_downloads?: boolean;
   preferred_quality?: number;
   use_minsize?: boolean;
   minsize?: string;
   use_maxsize?: boolean;
   maxsize?: string;
   nzb_startup_search?: boolean;
+  notify_needs_you?: boolean;
   rss_checkinterval?: number;
   search_interval?: number;
   download_scan_interval?: number;
@@ -125,6 +127,7 @@ export interface ReadableConfig {
   enable_prowlarr?: boolean;
   prowlarr_host?: string;
   prowlarr_categories?: string;
+  prowlarr_minimum_seeders?: number;
   prowlarr_verify?: boolean;
   prowlarr_usenet?: boolean;
   storyarc_location?: string;
@@ -194,6 +197,7 @@ export interface WritableConfig {
   zero_level?: boolean;
   zero_level_n?: string;
   lowercase_filenames?: boolean;
+  retry_failed_downloads?: boolean;
   preferred_quality?: number;
   use_minsize?: boolean;
   minsize?: string;
@@ -201,6 +205,7 @@ export interface WritableConfig {
   maxsize?: string;
   nzb_startup_search?: boolean;
   migration_dismissed?: boolean;
+  notify_needs_you?: boolean;
   rss_checkinterval?: number;
   search_interval?: number;
   download_scan_interval?: number;
@@ -312,6 +317,7 @@ export interface WritableConfig {
   prowlarr_host?: string;
   prowlarr_apikey?: string;
   prowlarr_categories?: string;
+  prowlarr_minimum_seeders?: number;
   prowlarr_verify?: boolean;
   prowlarr_usenet?: boolean;
   storyarc_location?: string;
@@ -359,6 +365,7 @@ export const CONFIG_MINIMUMS = {
   rss_checkinterval: 20,
   search_interval: 360,
   dbupdate_interval: 60,
-  usenet_retention: 1,
+  usenet_retention: 0,
+  prowlarr_minimum_seeders: 0,
   ai_rpm_limit: 1,
 } as const satisfies Partial<Record<keyof WritableConfig, number>>;

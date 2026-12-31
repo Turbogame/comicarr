@@ -236,7 +236,155 @@ describe("accessible names for unlabeled controls", () => {
     await user.click(
       screen.getByRole("button", { name: "Import Selected (1)" }),
     );
-    expect(onConfirm).toHaveBeenCalledWith("scan-1", ["4050-2"]);
+    expect(onConfirm).toHaveBeenCalledWith("scan-1", ["4050-2"], {});
+  });
+
+  it("leaves a scan match that is not certain to the person", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    renderMinimal(
+      <LibraryScanResults
+        results={[
+          ...scanResults,
+          {
+            ...scanResults[0],
+            series_name: "Thor",
+            match: {
+              ...scanResults[0].match!,
+              comicid: "4050-2",
+              name: "Thor",
+              unsure: true,
+            },
+          },
+        ]}
+        scanId="scan-1"
+        onConfirm={onConfirm}
+        isConfirming={false}
+        type="comic"
+      />,
+    );
+    const [unsure, certain] = screen.getAllByRole("checkbox");
+    expect(unsure.getAttribute("aria-label")).toBe("Select Thor");
+    expect(unsure.getAttribute("aria-checked")).toBe("false");
+    expect(certain.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getAllByText(/^Not certain/)).toHaveLength(1);
+    await user.click(unsure);
+    await user.click(
+      screen.getByRole("button", { name: "Import Selected (2)" }),
+    );
+    expect(onConfirm).toHaveBeenCalledWith("scan-1", ["4050-1", "4050-2"], {});
+  });
+
+  it("imports the series that the person chose for a folder", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const choices = [
+      { comicid: "1", name: "Thor", year: "1966", issues: "376" },
+      { comicid: "2", name: "Thor", year: "2020", issues: "35" },
+    ];
+    renderMinimal(
+      <LibraryScanResults
+        results={[
+          {
+            series_name: "Thor",
+            file_count: 2,
+            matched: true,
+            folder: "/comics/Thor",
+            match: { ...choices[0], confidence: 70, unsure: true },
+            choices,
+          },
+          {
+            series_name: "Thor (1966)",
+            file_count: 2,
+            matched: true,
+            folder: "/comics/Thor (1966)",
+            match: { ...choices[0], confidence: 100 },
+          },
+        ]}
+        scanId="scan-1"
+        onConfirm={onConfirm}
+        isConfirming={false}
+        type="comic"
+      />,
+    );
+    const checkbox = screen.getByRole("checkbox", { name: "Select Thor" });
+    const select = screen.getByRole("combobox", { name: "Series for Thor" });
+    expect(screen.getByRole("option", { name: "Thor (2020) · 35 issues" }));
+    await user.selectOptions(select, "2");
+    expect(checkbox.getAttribute("aria-checked")).toBe("true");
+    screen.getByText("Thor (2020)");
+    await user.click(
+      screen.getByRole("button", { name: "Import Selected (2)" }),
+    );
+    expect(onConfirm).toHaveBeenCalledWith("scan-1", ["1", "2"], {
+      "2": "/comics/Thor",
+    });
+  });
+
+  it("says how many of the selected matches are guesses, and that two folders have one series", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const choices = ["1966", "2014", "2020"].map((year) => ({
+      comicid: year,
+      name: "Thor",
+      year,
+      issues: "35",
+    }));
+    const folder = (name: string, year: string, unsure: boolean) => ({
+      series_name: name,
+      file_count: 2,
+      matched: true,
+      folder: `/comics/${name}`,
+      match: {
+        ...choices.find((c) => c.year === year)!,
+        confidence: unsure ? 70 : 100,
+        ...(unsure && { unsure }),
+      },
+      ...(unsure && { choices }),
+    });
+    renderMinimal(
+      <LibraryScanResults
+        results={[
+          folder("Thor", "2014", true),
+          folder("Thor again", "2014", true),
+          folder("Old Thor", "1966", true),
+          folder("Thor (2020)", "2020", false),
+        ]}
+        scanId="scan-1"
+        onConfirm={onConfirm}
+        isConfirming={false}
+        type="comic"
+      />,
+    );
+    const pick = (name: string, year: string) =>
+      user.selectOptions(
+        screen.getByRole("combobox", { name: `Series for ${name}` }),
+        year,
+      );
+    expect(screen.queryByText(/guess/)).toBeNull();
+    expect(screen.queryByText(/More than one folder/)).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Select All" }));
+    screen.getByText("2 of them are guesses. Check their years first.");
+    expect(screen.getAllByText(/More than one folder/)).toHaveLength(2);
+    screen.getByRole("button", { name: "Import Selected (3)" });
+
+    // What the person chose is no guess, nor is a series that another folder has for certain.
+    await pick("Thor again", "2014");
+    await pick("Thor again", "1966");
+    await pick("Thor", "2020");
+    expect(screen.queryByText(/guess/)).toBeNull();
+    expect(screen.getAllByText(/More than one folder/)).toHaveLength(4);
+    await user.click(
+      screen.getByRole("button", { name: "Import Selected (2)" }),
+    );
+    expect(onConfirm).toHaveBeenCalledWith("scan-1", ["1966", "2020"], {
+      "1966": "/comics/Thor again",
+      "2020": "/comics/Thor",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Deselect All" }));
+    expect(screen.queryByText(/More than one folder/)).toBeNull();
   });
 
   it("names LibraryScanResults checkboxes and buttons", () => {

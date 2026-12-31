@@ -33,6 +33,8 @@ class FakeIndexers:
     def __init__(self, monkeypatch, tmp_path, hosts):
         self.requests = []
         self.busiest = Counter()
+        # The same for each path, as Prowlarr and Jackett give every indexer its own.
+        self.busiest_path = Counter()
         self.before_answer = lambda host, query: None
         self.titles = lambda host, query: ["%s (2024) (Digital) (%s)" % (query, host.split(".")[0])]
         self._in_flight = Counter()
@@ -120,6 +122,7 @@ class FakeIndexers:
         """Forget every request and every block, cooldown and failure they led to."""
         self.requests.clear()
         self.busiest.clear()
+        self.busiest_path.clear()
         runtime.current().provider_blocklist.clear()
         search._indexer_cooldowns.clear()
         failures.clear()
@@ -131,10 +134,13 @@ class FakeIndexers:
     def _get(self, url, **_kwargs):
         parts = urlsplit(url)
         host, query = parts.netloc, parse_qs(parts.query)["q"][0]
+        path = host + parts.path
         with self._lock:
             self.requests.append((host, query))
             self._in_flight[host] += 1
             self.busiest[host] = max(self.busiest[host], self._in_flight[host])
+            self._in_flight[path] += 1
+            self.busiest_path[path] = max(self.busiest_path[path], self._in_flight[path])
         try:
             answer = self.before_answer(host, query)
             if isinstance(answer, requests.Response):
@@ -146,13 +152,14 @@ class FakeIndexers:
         finally:
             with self._lock:
                 self._in_flight[host] -= 1
+                self._in_flight[path] -= 1
 
     def _feed(self, host, query):
         items = "".join(
             "<item><title>{title}</title><guid>http://{host}/details/{key}</guid>"
             "<link>http://{host}/get/{key}.nzb</link><pubDate>Tue, 02 Jan 2024 00:00:00 +0000</pubDate>"
             "<enclosure url='http://{host}/get/{key}.nzb' length='41943040' type='application/x-nzb'/></item>".format(
-                title=title, host=host, key=title.replace(" ", "-")
+                title=title, host=host, key=title.replace(" ", "-").replace("'", "%27")
             )
             for title in self.titles(host, query)
         )

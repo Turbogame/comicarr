@@ -1,6 +1,6 @@
 import { ph, t } from "@lingui/core/macro";
 import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type Query } from "@tanstack/react-query";
 import { useToast } from "@/components/ui/toast";
 import type { ActivityStatusResponse } from "@/hooks/useActivityStatus";
 import {
@@ -36,6 +36,7 @@ import {
   type TroubleToast,
 } from "@/lib/activityLive";
 import { createPacedRefresh } from "@/lib/pacedRefresh";
+import { createRefetchChanged } from "@/lib/refetchChanged";
 import {
   checkSeriesAdds,
   getLastAttempt,
@@ -66,12 +67,47 @@ export const PROLONGED_LOSS_MS = 60_000;
  */
 export const HIDDEN_RELEASE_MS = 5_000;
 
+/** At most one sign-in check in this time, however many requests fail. */
+export const SIGN_IN_CHECK_MS = 5_000;
+
+/**
+ * How long a page must be open before it is loaded again for a proxy. Until
+ * then a rate limit may still refuse the many requests of a page load.
+ */
+export const PROXY_RELOAD_MS = 30_000;
+
+/** Until the user closes it. */
+const SIGNED_OUT_TOAST_MS = 24 * 60 * 60 * 1000;
+
 const AI_INVALIDATION_KEYS = [
   ["ai", "activity"],
   ["ai", "status"],
   ["ai", "recommendations"],
   ["dashboard"],
 ];
+
+/** The series an arc is missing. Reading them asks Comic Vine. */
+const ARC_MISSING = "missing";
+
+/**
+ * What a change to an issue, a series or an arc can make out of date. The
+ * library list is left out because it is large.
+ */
+function isChangeable({ queryKey: [root, id, part] }: Query): boolean {
+  if (root === "series") return id !== undefined && id !== "names" && !part;
+  if (root === "storyArcs") return part !== ARC_MISSING;
+  return root === "wanted" || root === "issue-detail" || root === "upcoming";
+}
+
+/** Asks without following a redirect to a sign-in page. */
+const ask = (path: string) => fetch(path, { redirect: "manual" });
+
+/**
+ * True for a sign-in proxy that stands in front of Comicarr and wants a new
+ * sign-in. Comicarr itself never answers a page or the session check like this.
+ */
+const isTurnedAway = ({ type, status }: Response) =>
+  type === "opaqueredirect" || status === 401 || status === 403;
 
 async function readTimeline(limit: number): Promise<TimelineEvent[]> {
   const page = await apiRequest<TimelinePage>(
@@ -100,7 +136,7 @@ type UseServerEventsReturn = {
  */
 export function useServerEvents(enabled = true): UseServerEventsReturn {
   const queryClient = useQueryClient();
-  const { addToast } = useToast();
+  const { addToast, removeToast } = useToast();
   const [isConnected, setIsConnected] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [connectionLost, setConnectionLost] = useState(false);
@@ -142,6 +178,12 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
     const pendingCollateral = new Map<string, string[]>();
     const pendingIssuePages = new Map<string, readonly unknown[]>();
     const paced = createPacedRefresh();
+    const refetch = createRefetchChanged(queryClient);
+    const startedAt = Date.now();
+    let checkedAt = 0;
+    let sentToLogin = false;
+    let signedOutToast: string | null = null;
+    let typedOn = "";
     let hiddenAt = Date.now();
     let troubleToasts = 0;
 
@@ -162,8 +204,8 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
     const refreshLibrary = () =>
       paced.request("library", LIBRARY_PACE, () =>
         Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["series"], exact: true }),
-          queryClient.invalidateQueries({ queryKey: ["series", "names"] }),
+          refetch({ queryKey: ["series"], exact: true }),
+          refetch({ queryKey: ["series", "names"] }),
         ]),
       );
 
@@ -171,9 +213,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       for (const [key, queryKey] of pendingCollateral) {
         if (key === "series") refreshLibrary();
         else {
-          paced.request(key, ACTIVITY_PACE, () =>
-            queryClient.invalidateQueries({ queryKey }),
-          );
+          paced.request(key, ACTIVITY_PACE, () => refetch({ queryKey }));
         }
       }
       pendingCollateral.clear();
@@ -184,7 +224,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
           );
         } else {
           paced.request(`issue:${hash}`, ISSUE_PACE, () =>
-            queryClient.invalidateQueries({ queryKey, exact: true }),
+            refetch({ queryKey, exact: true }),
           );
         }
       }
@@ -203,9 +243,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       }
       paced.request("activity", ACTIVITY_PACE, () =>
         Promise.all(
-          ACTIVITY_INVALIDATION_KEYS.map((queryKey) =>
-            queryClient.invalidateQueries({ queryKey }),
-          ),
+          ACTIVITY_INVALIDATION_KEYS.map((queryKey) => refetch({ queryKey })),
         ),
       );
       flushCollateral();
@@ -233,7 +271,12 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         for (const queryKey of ISSUE_LIST_KEYS) {
           for (const query of queryClient.getQueryCache().findAll({
             queryKey,
-            predicate: ({ state }) => listsIssue(state.data, event.subject_id),
+            // A list on its first load may still get the old row.
+            predicate: ({ state, queryKey }) =>
+              listsIssue(state.data, event.subject_id) ||
+              (state.data === undefined &&
+                state.fetchStatus === "fetching" &&
+                queryKey[2] !== ARC_MISSING),
           })) {
             pendingIssuePages.set(query.queryHash, query.queryKey);
           }
@@ -247,6 +290,22 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       if (failed) toastFailedAdd(failed);
       return isKnown;
     };
+
+    /**
+     * A change made on another device or in another tab writes no event, so
+     * read the page on screen again, and the others when they are next opened.
+     * A change that is being saved here refetches by itself.
+     */
+    const rereadPages = () =>
+      paced.request("missed", ISSUE_PACE, () =>
+        queryClient.invalidateQueries({
+          predicate: (query) =>
+            isChangeable(query) &&
+            query.state.status === "success" &&
+            query.state.fetchStatus === "idle",
+          refetchType: queryClient.isMutating() > 0 ? "none" : "active",
+        }),
+      );
 
     /**
      * Bring the tab level with the server after a time without a stream. The
@@ -275,6 +334,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       );
       if (complete) {
         flushCollateral();
+        rereadPages();
       } else {
         pendingCollateral.clear();
         pendingIssuePages.clear();
@@ -285,7 +345,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
           ["issue-detail"],
           ["upcoming"],
         ]) {
-          queryClient.invalidateQueries({ queryKey });
+          void refetch({ queryKey });
         }
       }
       // No missed event names a page that failed because the server was away.
@@ -342,6 +402,47 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       return delay;
     };
 
+    /**
+     * Without a session the page would stay as it was and say nothing. Loading
+     * it again leads to the sign-in page, and from there back to this page.
+     */
+    const leaveIfSignedOut = async () => {
+      try {
+        const response = await ask("/api/auth/check-session");
+        if (isTurnedAway(response)) {
+          if (Date.now() - startedAt < PROXY_RELOAD_MS) return;
+          // A proxy that lets the page through would only show it again.
+          if (!isTurnedAway(await ask(window.location.pathname))) return;
+        } else {
+          if (!response.ok) return;
+          const { authenticated } = await response.json();
+          if (authenticated === true && signedOutToast !== null) {
+            removeToast(signedOutToast);
+            signedOutToast = null;
+          }
+          if (authenticated !== false) return;
+        }
+        if (!isMounted) return;
+        // What the user typed on this page would be lost.
+        if (typedOn === window.location.pathname) {
+          signedOutToast ??= addToast({
+            type: "error",
+            title: t`You are signed out`,
+            description: t`This page stays open so that you do not lose what you entered. Sign in to Comicarr in another tab, then go on here.`,
+            duration: SIGNED_OUT_TOAST_MS,
+          });
+          return;
+        }
+        // Once: a page with unsaved settings makes the browser ask first.
+        if (sentToLogin) return;
+        sentToLogin = true;
+        eventSourceRef.current?.close();
+        window.location.reload();
+      } catch {
+        // Not an answer from Comicarr.
+      }
+    };
+
     const setupEventSource = () => {
       if (!isMounted || document.hidden) return;
 
@@ -373,15 +474,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         if (needsCatchUpRef.current) {
           void catchUp();
 
-          fetch("/api/auth/check-session")
-            .then((r) => r.json())
-            .then((data) => {
-              if (!data.authenticated) {
-                evtSource.close();
-                window.location.href = "/login";
-              }
-            })
-            .catch(() => {});
+          void leaveIfSignedOut();
         }
         // An add may have finished without a stream.
         checkSeriesAdds((add) => isMounted && toastFailedAdd(add));
@@ -399,6 +492,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         if (!isMounted) return;
         const delay = reconnectLater();
         if (!refused) return;
+        void leaveIfSignedOut();
         void checkHealth().then((up) => {
           if (!up || eventSourceRef.current !== evtSource) return;
           reconnectDelayRef.current = Math.min(
@@ -464,6 +558,19 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
       });
     };
 
+    // An open stream stays open when the session ends. What shows it then is a
+    // request that fails, and every page asks for something each half minute.
+    const stopWatching = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "error") return;
+      if (Date.now() - checkedAt < SIGN_IN_CHECK_MS) return;
+      checkedAt = Date.now();
+      void leaveIfSignedOut();
+    });
+
+    const onInput = () => {
+      typedOn = window.location.pathname;
+    };
+
     /**
      * A backgrounded tab has no retry pending when the operator comes back.
      * Returning to the tab is a signal the server may be up, so retry now and
@@ -471,6 +578,8 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
      */
     const retryIfDisconnected = () => {
       if (!isMounted || document.hidden) return;
+      // The user may come from the tab where they signed in.
+      if (signedOutToast !== null) void leaveIfSignedOut();
       const current = eventSourceRef.current;
       if (current && current.readyState !== EventSource.CLOSED) return;
       reconnectDelayRef.current = 1000;
@@ -524,6 +633,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
 
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("focus", retryIfDisconnected);
+    document.addEventListener("input", onInput);
 
     // A tab opened in the background loads its data now and connects later.
     if (document.hidden) needsCatchUpRef.current = true;
@@ -531,9 +641,11 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
 
     return () => {
       isMounted = false;
+      stopWatching();
 
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("focus", retryIfDisconnected);
+      document.removeEventListener("input", onInput);
 
       for (const timer of [
         reconnectTimeoutRef,
@@ -555,7 +667,7 @@ export function useServerEvents(enabled = true): UseServerEventsReturn {
         eventSourceRef.current = null;
       }
     };
-  }, [enabled, queryClient, addToast]);
+  }, [enabled, queryClient, addToast, removeToast]);
 
   const live: LiveConnectionState = connectionLost
     ? "lost"

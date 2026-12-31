@@ -35,6 +35,7 @@ from comicarr.app.core import logger, runtime
 from comicarr.app.library.directories import check_valid_perms as check_valid_perms
 from comicarr.app.library.directories import setperms as setperms
 from comicarr.app.library.directories import validateAndCreateDirectory as validateAndCreateDirectory
+from comicarr.app.library.title_spelling import LibrarySpelling, series_titles
 
 # `\s*\.?\s*` rather than `\.?\s*`: the token walker splits `Vol.33` into
 # `Vol .33`, moving the separator dot AFTER the space, so a pattern that only
@@ -118,6 +119,7 @@ class FileChecker(object):
         justparse=None,
         file=None,
         pp_mode=False,
+        only=None,
     ):
         if dir:
             self.dir = dir
@@ -168,7 +170,11 @@ class FileChecker(object):
         else:
             self.pp_mode = False
 
+        # Look at these paths alone, not at everything in ``dir``.
+        self.only = only
+
         self.failed_files = []
+        self.library_spelling = LibrarySpelling()
         self.dynamic_handlers = list(DYNAMIC_HANDLERS)
         self.dynamic_replacements = list(DYNAMIC_REPLACEMENTS)
         self.rippers = ["-empire", "-empire-hd", "minutemen-", "-dcp", "Glorith-HD"]
@@ -203,7 +209,7 @@ class FileChecker(object):
                 "booktype": runresults["booktype"],
             }
         else:
-            filelist = self.traverse_directories(self.dir)
+            filelist = self.traverse_directories(self.dir) if self.only is None else self._only_files()
             parsed_names = self._parsed_names_of_series()
             for files in filelist:
                 filedir = files["directory"]
@@ -277,6 +283,7 @@ class FileChecker(object):
                                 "sub": runresults["sub"],
                                 "comicfilename": runresults["comicfilename"],
                                 "comiclocation": runresults["comiclocation"],
+                                "comicsize": files["comicsize"],
                                 "series_name": runresults["series_name"],
                                 "series_volume": runresults["series_volume"],
                                 "alt_series": runresults["alt_series"],
@@ -639,6 +646,7 @@ class FileChecker(object):
                             }
                         )
 
+            test_exception = "".join([i for i in sf if not i.isdigit()])
             if re.sub("g11", "'", sf.lower()) == "director's":
                 try:
                     tmp_test = split_file.index(sf) + 1
@@ -657,8 +665,6 @@ class FileChecker(object):
                             test_exception = "Director's Cut"
                     except Exception:
                         pass
-            else:
-                test_exception = "".join([i for i in sf if not i.isdigit()])
 
             if any(ext == test_exception.upper() for ext in ISSUE_EXCEPTIONS):
                 logger.fdebug("Exception match: %s" % test_exception)
@@ -1135,7 +1141,7 @@ class FileChecker(object):
                 if len(possible_issuenumbers) > 0:
                     for x in possible_years:
                         logger.fdebug("yearposition[%s] -- dc[position][%s]" % (yearposition, x["yearposition"]))
-                        if yearposition < x["yearposition"]:
+                        if yearposition is None or yearposition < x["yearposition"]:
                             if all(
                                 [
                                     len(possible_issuenumbers) == 1,
@@ -1426,9 +1432,9 @@ class FileChecker(object):
             series_name = " ".join(split_file[:highest_series_pos])
         else:
             if highest_series_pos <= issue_number_position and all([len(split_file[0]) == 4, split_file[0].isdigit()]):
-                if re.sub(r"[\.\s]", "", split_file[yearposition + 1]).strip().lower() == "ad" or all(
-                    [split_file[yearposition + 1].lower() == "a" and split_file[yearposition + 2].lower() == "d"]
-                ):
+                # A file may be named by a year alone ("2000.cbz"), so nothing has to follow it.
+                following = [re.sub(r"[\.\s]", "", x).lower() for x in split_file[yearposition + 1 : yearposition + 3]]
+                if following[:1] == ["ad"] or following == ["a", "d"]:
                     series_name = " ".join(split_file[yearposition:highest_series_pos])
                     issue_year = None
                 else:
@@ -1634,15 +1640,17 @@ class FileChecker(object):
         if manga_chapter is not None and (issue_number is None or booktype == "manga"):
             final_issue_number = manga_chapter
 
+        spelled = self.library_spelling.of(
+            {"series_name": series_name, "series_name_decoded": series_name_decoded, "alt_series": alt_series},
+            series_titles(self.og_watchcomic, self.AlternateSearch),
+        )
         series_info = {
+            **spelled,
             "sub": path_list,
             "type": re.sub(r"\.", "", filetype).strip(),
             "comicfilename": filename,
             "comiclocation": self.dir,
-            "series_name": series_name,
-            "series_name_decoded": series_name_decoded,
             "issueid": issueid,
-            "alt_series": alt_series,
             "alt_issue": alt_issue,
             "series_volume": issue_volume if manga_volume is None else "v%s" % manga_volume,
             "series_volume_implied": volume_implied and manga_volume is None,
@@ -1931,6 +1939,26 @@ class FileChecker(object):
         logger.info("there are %s files." % len(filelist))
 
         return filelist
+
+    def _only_files(self):
+        """The chosen files as ``traverse_directories`` would list them."""
+        found = []
+        for path in self.only:
+            directory, filename = os.path.split(path)
+            try:
+                comicsize = os.path.getsize(path)
+            except OSError as e:
+                logger.warn("error: %s" % e)
+                continue
+            if comicsize:
+                found.append(
+                    {
+                        "directory": None if directory == self.dir else directory,
+                        "filename": filename,
+                        "comicsize": comicsize,
+                    }
+                )
+        return found
 
     def dynamic_replace(self, series_name):
         mod_watchcomic = None

@@ -20,7 +20,7 @@ from comicarr.app.core.security import (
     load_or_create_jwt_key,
     validate_jwt_token,
 )
-from comicarr.app.search.provider_config import split_newznab_category_field
+from comicarr.app.search.provider_config import serialize_minimum_seeders, split_newznab_category_field
 from comicarr.app.system import router as system_router
 from comicarr.app.system import service as system_service
 
@@ -886,7 +886,11 @@ class TestConfigService:
         result = system_service.update_providers(ctx, {"type": provider_type, "providers": providers})
 
         assert result == {"success": True}
-        ctx.config.apply_transaction.assert_called_once_with({config_key: providers}, configure=False)
+        values = {config_key: providers}
+        if provider_type == "torznab":
+            # A new indexer starts at the default, in the same write.
+            values["TORZNAB_MINIMUM_SEEDERS"] = serialize_minimum_seeders(providers, [1])
+        ctx.config.apply_transaction.assert_called_once_with(values, configure=False)
         ctx.config.configure.assert_not_called()
         ctx.config.writeconfig_values.assert_not_called()
 

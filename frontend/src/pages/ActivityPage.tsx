@@ -3,7 +3,7 @@ import { Trans } from "@lingui/react/macro";
 import { StatusDot } from "@/components/ui/status-dot";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import HealthView from "@/components/activity/health/HealthView";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   createColumnHelper,
@@ -22,6 +22,7 @@ import {
   type InFlightItem,
   type QueueItem,
 } from "@/hooks/useActivity";
+import { useHistoryScroll, useHistoryState } from "@/hooks/useHistoryPlace";
 import { useDebounce } from "@/hooks/use-debounce";
 import { TimelineView } from "@/components/activity/timeline";
 import { Button } from "@/components/ui/button";
@@ -48,6 +49,7 @@ import {
 } from "@/components/activity/ActivityTabs";
 import StatusBadge from "@/components/StatusBadge";
 import { useToast } from "@/components/ui/toast";
+import { ApiError } from "@/lib/api";
 import type { PaginationMeta } from "@/types";
 
 // Column ids (data keys), not visible text.
@@ -456,11 +458,13 @@ function LoadingRows() {
  * reset-on-change rule has no other owner (#360).
  */
 function useActivityTable(defaultSortId: string) {
-  const { page, limit, offset, nextPage, prevPage, resetPage } =
-    useServerPage(PAGE_SIZE);
-  const [search, setSearchState] = useState("");
+  const { page, limit, offset, nextPage, prevPage, resetPage } = useServerPage(
+    PAGE_SIZE,
+    { keepOnBack: true },
+  );
+  const [search, setSearchState] = useHistoryState("search", "");
   const debouncedSearch = useDebounce(search, 400);
-  const [sorting, setSorting] = useState<SortingState>([
+  const [sorting, setSorting] = useHistoryState<SortingState>("sorting", [
     { id: defaultSortId, desc: true },
   ]);
   const activeSort = sorting[0] ?? { id: defaultSortId, desc: true };
@@ -470,7 +474,7 @@ function useActivityTable(defaultSortId: string) {
       setSearchState(value);
       resetPage();
     },
-    [resetPage],
+    [resetPage, setSearchState],
   );
 
   const store = useMemo(
@@ -482,7 +486,7 @@ function useActivityTable(defaultSortId: string) {
         resetPage();
       },
     }),
-    [sorting, page, resetPage],
+    [sorting, page, resetPage, setSorting],
   );
 
   return {
@@ -537,6 +541,7 @@ function ActivityTableView<TData extends RowData>({
   onNextPage: () => void;
   onPrevPage: () => void;
 }) {
+  const keepScroll = useHistoryScroll("list");
   return (
     <>
       <ActivityToolbar
@@ -583,7 +588,7 @@ function ActivityTableView<TData extends RowData>({
       )}
       {!isLoading && !error && pagination && rows.length > 0 && (
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="flex-1 min-h-0 overflow-auto">
+          <div ref={keepScroll} className="flex-1 min-h-0 overflow-auto">
             <DataTable table={table} />
           </div>
           <DataTableServerPagination
@@ -652,9 +657,11 @@ function QueueView() {
         addToast({
           type: "error",
           message:
-            err instanceof Error
-              ? t`Unable to requeue direct download: ${ph({ error: err.message })}`
-              : t`Unable to requeue direct download: Unknown error`,
+            err instanceof ApiError && err.body?.code === "direct_downloads_off"
+              ? t`Direct downloads are off. Turn them on in Settings to try this download again.`
+              : err instanceof Error
+                ? t`Unable to requeue direct download: ${ph({ error: err.message })}`
+                : t`Unable to requeue direct download: Unknown error`,
         });
       }
     },

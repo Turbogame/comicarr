@@ -58,6 +58,7 @@ import {
   useBulkPauseSeries,
   useBulkResumeSeries,
 } from "@/hooks/useSeries";
+import { useHistoryScroll } from "@/hooks/useHistoryPlace";
 import { useToast } from "@/components/ui/toast";
 import type { Comic } from "@/types";
 
@@ -100,6 +101,7 @@ export default function SeriesTable({
     history: "replace",
   });
   const confirm = useConfirm();
+  const keepScroll = useHistoryScroll("list");
 
   const bulkDeleteMutation = useBulkDeleteSeries();
   const bulkPauseMutation = useBulkPauseSeries();
@@ -219,14 +221,23 @@ export default function SeriesTable({
     });
     if (!confirmed) return;
     try {
-      await bulkDeleteMutation.mutateAsync(selectedSeriesIds);
-      addToast({
-        type: "success",
-        message: plural(selectedSeriesIds.length, {
-          one: "# series deleted",
-          other: "# series deleted",
-        }),
-      });
+      const result = await bulkDeleteMutation.mutateAsync(selectedSeriesIds);
+      const { deleted, total } = result;
+      if (deleted === 0) throw new Error("nothing was deleted");
+      addToast(
+        deleted < total
+          ? {
+              type: "info",
+              message: t`${ph({ deleted })} of ${ph({ total })} series deleted. Try again for the rest in a moment.`,
+            }
+          : {
+              type: "success",
+              message: plural(result.deleted, {
+                one: "# series deleted",
+                other: "# series deleted",
+              }),
+            },
+      );
       clearSelection();
     } catch {
       addToast({
@@ -459,14 +470,17 @@ export default function SeriesTable({
 
       {/* Body */}
       {isGridView ? (
-        <div className="flex-1 min-h-0 overflow-auto px-8 pb-6 pt-1">
+        <div
+          ref={keepScroll}
+          className="flex-1 min-h-0 overflow-auto px-8 pb-6 pt-1"
+        >
           <SeriesGrid
             rows={pageRows}
             onCardClick={(comic) => navigate(`/library/${comic.ComicID}`)}
           />
         </div>
       ) : (
-        <div className="flex-1 min-h-0 overflow-auto">
+        <div ref={keepScroll} className="flex-1 min-h-0 overflow-auto">
           {/* min-width only on md+: phone list is a 3-col adaptive row, not a
               squeezed desktop table that collapses the title track (#414). */}
           <div

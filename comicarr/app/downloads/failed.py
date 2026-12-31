@@ -31,6 +31,13 @@ from comicarr.app.series import queries as series_queries
 
 FAIL_REASON_RESEARCHING = "download_failed_researching"
 FAIL_REASON_NO_AUTO_HANDLING = "download_failed_no_auto_handling"
+FAIL_REASON_NEXT_RELEASE = "download_failed_next_release"
+FAIL_REASON_SEVERAL_RELEASES = "download_failed_several_releases"
+FAIL_REASON_NO_OTHER_RELEASE = "download_failed_no_other_release"
+FAIL_REASON_TORRENT_ERROR = "torrent_error"
+FAIL_REASON_TORRENT_STILL = "torrent_no_progress"
+FAIL_REASON_TORRENT_REMOVED = "torrent_removed"
+FAIL_REASONS_TORRENT = (FAIL_REASON_TORRENT_ERROR, FAIL_REASON_TORRENT_STILL, FAIL_REASON_TORRENT_REMOVED)
 
 STATUS_RETRIED = "retried"
 
@@ -241,6 +248,14 @@ class FailedProcessor(object):
             rows = [row for row in rows if row["ID"] == self.id]
         return rows[0] if len(rows) == 1 and rows[0]["NZBName"] else None
 
+    def _give_back_the_pack(self, issueid):
+        from comicarr.app.downloads import grabs
+
+        try:
+            grabs.pack_failed(issueid, self.prov)
+        except Exception as e:
+            logger.error("[FAILED-DOWNLOAD] The other issues were not given back: %s" % type(e).__name__)
+
     def Process(self):
         module = "[FAILED-DOWNLOAD]"
 
@@ -387,6 +402,7 @@ class FailedProcessor(object):
         self._log("Successfully marked as Failed.")
 
         self.issueid = issueid
+        self._give_back_the_pack(issueid)
         if runtime.current().config.FAILED_AUTO:
             self._terminalize_journal(
                 FAIL_REASON_RESEARCHING,

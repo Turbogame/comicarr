@@ -16,7 +16,9 @@ import errno
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from operator import itemgetter
 from pathlib import Path
 
@@ -30,18 +32,29 @@ from comicarr.app.core.tables import issues
 from comicarr.app.core.workers import start_background_thread
 from comicarr.app.downloads.torrent import monitor as torrent_monitor
 from comicarr.app.library import filers
-from comicarr.app.search import fast_start, rss
+from comicarr.app.search import download_limits, fast_start, rss
 from comicarr.app.search.commands import SearchCommand, SearchCommandError
+from comicarr.app.search.queue import LATER
 from comicarr.app.search.routes import classify, route_health
 
 
 def find_comic(
-    ctx, name, issue=None, type_="comic", mode="series", limit=None, offset=None, sort=None, content_type=None
+    ctx,
+    name,
+    issue=None,
+    type_="comic",
+    mode="series",
+    limit=None,
+    offset=None,
+    sort=None,
+    content_type=None,
+    read=None,
 ):
     """Search for comics across configured providers.
 
     Delegates to MangaDex for manga, or mb.findComic for comics/story arcs.
-    Returns results with in_library boolean added.
+    Returns results with in_library boolean added. ``read`` is how many results a
+    ComicVine search by "relevance" looks through for its first page.
     """
     from comicarr.app.search import mb
 
@@ -51,6 +64,7 @@ def find_comic(
     try:
         parsed_limit = int(limit) if limit else None
         parsed_offset = int(offset) if offset else None
+        parsed_read = int(read) if read else None
     except (ValueError, TypeError):
         return {"error": "Invalid pagination parameters"}
 
@@ -82,26 +96,24 @@ def find_comic(
         from comicarr.app.manga import mangadex
 
         searchresults = mangadex.search_manga(name, limit=parsed_limit, offset=parsed_offset, sort=sort)
-    elif type_ == "story_arc":
-        searchresults = mb.findComic(
-            name,
-            mode,
-            issue=None,
-            search_type="story_arc",
-            limit=parsed_limit,
-            offset=parsed_offset,
-            sort=sort,
-        )
     else:
-        searchresults = mb.findComic(
-            name,
-            mode,
-            issue=issue,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            sort=sort,
-            content_type=content_type,
-        )
+        story_arc = type_ == "story_arc"
+        try:
+            searchresults = mb.findComic(
+                name,
+                mode,
+                issue=None if story_arc else issue,
+                search_type="story_arc" if story_arc else None,
+                limit=parsed_limit,
+                offset=parsed_offset,
+                sort=sort,
+                content_type=None if story_arc else content_type,
+                strict=True,
+                read=parsed_read,
+            )
+        except mb.ComicVineError as e:
+            logger.warn("[SEARCH] ComicVine gave no results to show: %s" % (e,))
+            return {"error": mb.search_error_text(e)}
 
     def add_in_library(comic):
         comic["in_library"] = comic.get("haveit") != "No"
@@ -119,6 +131,17 @@ def find_comic(
         return {"results": searchresults}
     else:
         return {"error": "Search returned no results"}
+
+
+def series_search_needs_key(ctx):
+    """Whether a search for a comic series would ask ComicVine, and there is no key to ask it with."""
+    from comicarr.app.search import mb
+
+    return mb.provider_of_series_search() == "comicvine" and getattr(ctx.config, "COMICVINE_API", None) in (
+        None,
+        "",
+        "None",
+    )
 
 
 def find_manga(ctx, name, limit=None, offset=None, sort=None):
@@ -170,7 +193,7 @@ def add_comic(ctx, comic_id, folder=None, *, want=False, announce=False):
 
     ``announce`` narrates the add as soon as the series page has something to show.
     """
-    from comicarr.app.metadata import metron
+    from comicarr.app.metadata import metron, metron_limit
     from comicarr.app.series import add as series_add
     from comicarr.app.series import location as series_location
 
@@ -199,6 +222,10 @@ def add_comic(ctx, comic_id, folder=None, *, want=False, announce=False):
         if announce:
             watch["announce"] = True
         series_add.queue_series_adds([watch])
+    except metron_limit.MetronRefused as e:
+        return {"success": False, "error": str(e), "status": 429}
+    except metron_limit.MetronUnavailable as e:
+        return {"success": False, "error": str(e)}
     except Exception as e:
         logger.error("[SEARCH] Error adding comic %s: %s" % (comic_id, e))
         return {"success": False, "error": "Could not queue this series. The log has the reason."}
@@ -302,24 +329,26 @@ def add_series_from_provider(ctx, provider, provider_id, *, want=False):
     a folder Comicarr cannot use), plus ``error``.
     """
     from comicarr.app.common import series_kind
-    from comicarr.app.metadata import metron
+    from comicarr.app.metadata import metron, metron_limit
     from comicarr.app.series import queries as series_queries
 
     provider_id = str(provider_id).strip()
     if provider == "metron":
         try:
             cv_id = metron.get_cv_id(metron.METRON_ID_PREFIX + metron.strip_metron_prefix(provider_id))
+        except metron_limit.MetronUnavailable as e:
+            return {"success": False, "reason": "unavailable", "error": str(e)}
         except Exception as e:
             logger.error("[SEARCH] Metron lookup failed for %s: %s" % (provider_id, e))
             return {"success": False, "reason": "unavailable", "error": "Metron could not be reached."}
         if not cv_id:
-            # get_cv_id answers None both for a series with no mapping and for
-            # a failed lookup, so this cannot say which.
+            # get_cv_id answers None both for a series with no mapping and
+            # without a Metron login, so this cannot say which.
             return {
                 "success": False,
                 "reason": "unavailable",
                 "error": "Metron gave no ComicVine id for series %s: it has none, or Metron "
-                "could not be reached." % provider_id,
+                "search is not set up." % provider_id,
             }
         provider, provider_id = "comicvine", str(cv_id)
 
@@ -334,6 +363,13 @@ def add_series_from_provider(ctx, provider, provider_id, *, want=False):
         series_id
     ):
         return {"success": True, "series_id": series_id, "already": True, "want_queued": False}
+    if provider == "comicvine" and not (series_id.isascii() and series_id.isdecimal()):
+        # The add would leave a "Fetch failed" series behind that no refresh can fill.
+        return {
+            "success": False,
+            "reason": "rejected",
+            "error": "%s is not a ComicVine series id: those are numbers." % series_id,
+        }
 
     if provider in MANGA_PROVIDERS:
         result = add_manga(ctx, series_id, want=want)
@@ -1054,12 +1090,14 @@ def provider_unreachable(exc):
     return isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
 
 
-def disable_provider(site, reason=None, delay=0):
+def disable_provider(site, reason=None, delay=0, at_most=None):
     if not delay:
         if runtime.current().config.BLOCKLIST_TIMER > 0:
             delay = int(runtime.current().config.BLOCKLIST_TIMER)
         else:
             delay = 3600
+    if at_most:
+        delay = min(delay, at_most)
     mins = int(delay / 60) + (delay % 60 > 0)
     logger.info("Temporarily blocking provider %s for %s minutes..." % (site, mins))
     for entry in list(runtime.current().provider_blocklist):
@@ -1147,11 +1185,13 @@ def _process_search_command(command):
             }
         )
         return {"status": True, "source": "local"}
-    return comicarr.app.search.engine.searchforissue(
-        command.issueid,
-        manual=command.manual,
-        entity_type=command.entity_type,
-    )
+    engine = comicarr.app.search.engine
+    with engine.older_issue_search() if command.queue_priority == LATER else nullcontext():
+        return engine.searchforissue(
+            command.issueid,
+            manual=command.manual,
+            entity_type=command.entity_type,
+        )
 
 
 def _search_outcome(result, held=False):
@@ -1165,6 +1205,8 @@ def _search_outcome(result, held=False):
             return ItemOutcome.SUCCEEDED, None
         if status is False and held:
             return None, fast_start.HOLD_REASON
+        if status is False and result.get("download_limited"):
+            return ItemOutcome.BLOCKED, download_limits.REASON
         if status is False and result.get("rate_limited"):
             return ItemOutcome.BLOCKED, comicarr.app.search.engine.RATE_LIMITED_REASON
         if status is False and result.get("providers_blocked"):
@@ -1189,6 +1231,26 @@ def _requeue_search_command(queue, command, ledger, reason):
     return requeued
 
 
+# A search that began this often is not kept again, or a disk that is full for some
+# writes only would have the providers asked for the same issue over and over.
+_KEEP_THROUGH_OUTAGES = 5
+
+
+def _keep_through_outage(queue, command, ledger, error):
+    """Hold ``command`` and all that waits behind it until the database answers, then queue it again.
+
+    The ledger still has it as open, so when the app stops first, the next start queues it.
+    """
+    logger.warn("[SEARCH-QUEUE] The database failed during the search for %s: %s" % (command.issueid, error))
+    requeue = partial(
+        ledger.record_requeue, command.run_id, command.entity_type, command.issueid, reason="database unavailable"
+    )
+    if not db.keep_trying(requeue, "The search queue"):
+        # The app stops, so this does not come back.
+        pacing.wait(0)
+    queue.put(command.to_mapping())
+
+
 def _record_search_worker_health(state, error=None):
     """Keep health telemetry best-effort so diagnostics cannot break queue ownership."""
     try:
@@ -1203,6 +1265,7 @@ def search_queue(queue, ledger=None, maintenance=None):
     import queue as queue_module
 
     from comicarr.app.acquisition.maintenance import MaintenanceBlocked, MaintenanceController, maintenance_retry_delay
+    from comicarr.app.search import new_wanted
 
     worker_maintenance = maintenance
     last_heartbeat = 0.0
@@ -1223,6 +1286,8 @@ def search_queue(queue, ledger=None, maintenance=None):
                 last_heartbeat = time.monotonic()
             continue
 
+        command = command_ledger = None
+        begun = 0
         try:
             if item == "exit":
                 logger.info("[SEARCH-QUEUE] Cleaning up workers for shutdown")
@@ -1251,6 +1316,7 @@ def search_queue(queue, ledger=None, maintenance=None):
                     continue
                 if item_state["state"] == ItemOutcome.RUNNING.value:
                     continue
+                begun = item_state.get("attempt_count") or 0
                 if not command_ledger.claim_item(command.run_id, command.entity_type, command.issueid):
                     continue
 
@@ -1265,7 +1331,10 @@ def search_queue(queue, ledger=None, maintenance=None):
                 ) as lease:
                     worker_maintenance.assert_lease_current(lease)
                     started = time.monotonic()
-                    result = _process_search_command(command)
+                    run = command_ledger.get_run(command.run_id) if command_ledger and command.run_id else None
+                    engine = comicarr.app.search.engine
+                    with engine.without_feeds() if new_wanted.skips_feeds(run) else nullcontext():
+                        result = _process_search_command(command)
             except Exception as e:
                 if not isinstance(e, MaintenanceBlocked):
                     if command_ledger and command.run_id:
@@ -1308,6 +1377,12 @@ def search_queue(queue, ledger=None, maintenance=None):
             logger.error("[SEARCH-QUEUE] Rejected malformed command: %s" % e)
             _record_search_worker_health("failed", e)
         except Exception as e:
+            if command and command.run_id and begun < _KEEP_THROUGH_OUTAGES and db.is_unavailable(e):
+                try:
+                    _keep_through_outage(queue, command, command_ledger, e)
+                    continue
+                except Exception as kept:
+                    e = kept
             logger.error("[SEARCH-QUEUE] Queue ownership failure; continuing worker: %s" % e)
             _record_search_worker_health("failed", e)
         finally:

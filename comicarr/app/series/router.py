@@ -27,7 +27,7 @@ from comicarr.app.core.security import COOKIE_NAME, require_api_key, require_ses
 from comicarr.app.imports import candidates as import_picks
 from comicarr.app.imports import finalization as import_finalization
 from comicarr.app.imports import folder_memory
-from comicarr.app.series import add_workers
+from comicarr.app.series import add_workers, moved_library
 from comicarr.app.series import location as series_locations
 from comicarr.app.series import queries as series_queries
 from comicarr.app.series import service as series_service
@@ -230,6 +230,21 @@ def update_series_location(
     if not result["success"]:
         return JSONResponse(status_code=500, content={"detail": result["error"], **result})
     return result
+
+
+@router.get("/library/moved-folders", dependencies=[Depends(require_session)])
+def preview_moved_folders(fresh: bool = Query(False)):
+    """Count the series whose stored folder is an old place of the library."""
+    return moved_library.preview(fresh)
+
+
+@router.post("/library/moved-folders", dependencies=[Depends(require_session)])
+def follow_moved_folders():
+    """Point those series at their folder in the library folders of now."""
+    try:
+        return {"success": True, "changed": moved_library.follow()}
+    except series_locations.SeriesLocationError as e:
+        return JSONResponse(status_code=e.status, content={"detail": e.detail})
 
 
 def _write_response(result):
@@ -829,15 +844,18 @@ def comic_scan_confirm(
 
     selected_ids = request_body.get("selected_ids", [])
     scan_id = request_body.get("scan_id")
+    chosen_folders = request_body.get("chosen_folders") or {}
 
     if not isinstance(selected_ids, list) or not all(isinstance(i, str) for i in selected_ids):
         return JSONResponse(status_code=400, content={"detail": "selected_ids must be a list of strings"})
     if not selected_ids:
         return JSONResponse(status_code=400, content={"detail": "No series selected"})
+    if not isinstance(chosen_folders, dict) or not all(isinstance(folder, str) for folder in chosen_folders.values()):
+        return JSONResponse(status_code=400, content={"detail": "chosen_folders must be an object of strings"})
     if not scan_id or not isinstance(scan_id, str):
         return JSONResponse(status_code=400, content={"detail": "Missing or invalid scan_id"})
 
-    result = series_service.comic_scan_confirm(ctx, selected_ids, scan_id)
+    result = series_service.comic_scan_confirm(ctx, selected_ids, scan_id, chosen_folders)
     if not result["success"]:
         status = 409 if result.get("stale") else 400
         return JSONResponse(status_code=status, content={"detail": result.get("error")})

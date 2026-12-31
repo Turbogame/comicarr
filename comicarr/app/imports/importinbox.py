@@ -33,7 +33,14 @@ from sqlalchemy import select
 from comicarr.app.common.filesystem import without_torrent_copies
 from comicarr.app.core import db, logger, runtime
 from comicarr.app.core.tables import comics
-from comicarr.app.imports.scanutil import COMIC_EXTENSIONS, name_similarity, normalize_title, normalized_similarity
+from comicarr.app.imports.arriving import is_arriving, may_still_grow
+from comicarr.app.imports.scanutil import (
+    COMIC_EXTENSIONS,
+    differs_by_a_word,
+    name_similarity,
+    normalize_title,
+    normalized_similarity,
+)
 from comicarr.app.library.filechecker import remembered_names
 from comicarr.app.manga import manga_parser
 
@@ -50,12 +57,18 @@ INBOX_SCAN_PROGRESS = {
 _SCAN_LOCK = threading.Lock()
 
 
-def inboxScan():
+def is_scanning():
+    return _SCAN_LOCK.locked()
+
+
+def inboxScan(tell_arriving=None):
     """Scan IMPORT_DIR for new comic/manga files.
 
     Groups files by parent directory, fuzzy-matches each group against
     series already in the library. Matches at or above AUTO_IMPORT_CONFIDENCE
     are auto-imported. Lower matches go to importresults for manual review.
+    Files that are still being copied stay for a later scan; ``tell_arriving``
+    is called with how many there are before anything is imported.
 
     Returns dict with scan results.
     """
@@ -91,13 +104,20 @@ def inboxScan():
     results = {
         "status": "completed",
         "total_files": 0,
+        "arriving": 0,
         "auto_imported": 0,
         "queued_for_review": 0,
         "errors": [],
     }
 
     try:
-        file_groups = _collect_file_groups(import_dir)
+        arriving = []
+        file_groups = _collect_file_groups(import_dir, arriving)
+        results["arriving"] = len(arriving)
+        if arriving:
+            logger.info("[IMPORT-INBOX] %d file(s) are still arriving and wait for a later scan" % len(arriving))
+        if tell_arriving is not None:
+            tell_arriving(len(arriving))
 
         total_files = sum(len(group_info["files"]) for group_info in file_groups.values())
         INBOX_SCAN_PROGRESS["total_files"] = total_files
@@ -152,8 +172,10 @@ def inboxScan():
     return results
 
 
-def _collect_file_groups(import_dir):
+def _collect_file_groups(import_dir, arriving=None):
     """Walk import_dir and group comic files by parent directory.
+
+    Files that are still being copied go into the ``arriving`` list instead.
 
     Returns dict: {group_key: {"group_name": str, "files": [filepath, ...]}}
     """
@@ -166,6 +188,10 @@ def _collect_file_groups(import_dir):
                 continue
 
             filepath = os.path.join(root, filename)
+            if is_arriving(filepath):
+                if arriving is not None:
+                    arriving.append(filepath)
+                continue
             rel_path = os.path.relpath(root, import_dir)
 
             if rel_path == ".":
@@ -260,7 +286,8 @@ def _match_group(group_key, group_info, series_list, matcher=None):
     """Match a file group against library series.
 
     If best match >= AUTO_IMPORT_CONFIDENCE, auto-import every file whose
-    parsed issue number exists in that series (or that has no number).
+    parsed issue number exists in that series (or that has no number), and
+    whose name has no word more or less than the series ("Annual", "Unlimited").
     Otherwise, queue each file in importresults for manual review.
 
     Returns dict with auto_imported and queued_for_review counts.
@@ -269,10 +296,13 @@ def _match_group(group_key, group_info, series_list, matcher=None):
     group_name = group_info["group_name"]
     files = group_info["files"]
 
+    result["auto_imported"] += _file_what_was_left(files)
     pending_files = _files_pending_import(files)
     skipped = len(files) - len(pending_files)
     if skipped:
-        logger.fdebug("[IMPORT-INBOX] Skipping %d already-imported file(s) in group '%s'" % (skipped, group_name))
+        logger.fdebug(
+            "[IMPORT-INBOX] Skipping %d already-imported or ignored file(s) in group '%s'" % (skipped, group_name)
+        )
     if not pending_files:
         return result
 
@@ -327,6 +357,7 @@ def _match_group(group_key, group_info, series_list, matcher=None):
                     candidate
                     and re.findall(r"\d+", file_identity) == re.findall(r"\d+", normalize_title(candidate))
                     and name_similarity(file_title, candidate) * 100 >= runtime.current().config.AUTO_IMPORT_CONFIDENCE
+                    and not differs_by_a_word(file_title, candidate)
                     for candidate in selected_titles
                 )
             )
@@ -350,6 +381,11 @@ def _match_group(group_key, group_info, series_list, matcher=None):
                     context,
                 )
                 result["queued_for_review"] += 1
+            elif may_still_grow(filepath):
+                logger.info(
+                    "[IMPORT-INBOX] %s does not have its end yet and waits for a later scan"
+                    % os.path.basename(filepath)
+                )
             else:
                 auto_files.append((filepath, issue_number))
         if not auto_files:
@@ -436,12 +472,41 @@ def _filepath_to_impid(filepath):
 
 
 def _files_pending_import(files):
-    """Filter out files whose importresults row is already Imported."""
+    """Filter out files whose importresults row is already Imported, and files a person told to ignore."""
     from comicarr.app.imports.queries import get_import_rows
 
     rows = get_import_rows([_filepath_to_impid(filepath) for filepath in files])
-    imported = {row["impID"] for row in rows if str(row.get("Status") or "").strip().casefold() == "imported"}
-    return [filepath for filepath in files if _filepath_to_impid(filepath) not in imported]
+    done = {
+        row["impID"]
+        for row in rows
+        if str(row.get("Status") or "").strip().casefold() == "imported" or row.get("IgnoreFile") == 1
+    }
+    return [filepath for filepath in files if _filepath_to_impid(filepath) not in done]
+
+
+def _file_what_was_left(files):
+    """Place files in the library that were imported while matched files stayed in the import folder.
+
+    Does nothing until the person chooses to have files placed. Returns how many
+    were placed. One that cannot be placed waits on the Import page like any other.
+    """
+    from comicarr.app.common import placement
+    from comicarr.app.imports.queries import get_left_in_place, wait_again
+
+    config = runtime.current().config
+    if not getattr(config, "IMP_MOVE", False):
+        return 0
+    filed = 0
+    rows = get_left_in_place(
+        [_filepath_to_impid(filepath) for filepath in files], moving=placement.imports_are_moved(config)
+    )
+    for row in rows:
+        series = {"ComicID": row["ComicID"], "ComicName": row["ComicName"]}
+        wait_again(row["impID"])
+        filed += _finalize_auto_import_group(
+            [row["ComicLocation"]], series, row["MatchConfidence"] or 100, issue_id=row["IssueID"]
+        )
+    return filed
 
 
 def _series_issue_number(filepath, series, context):
@@ -483,7 +548,7 @@ def _pending_auto_import_record(filepath, series, confidence, issue_number):
     logger.fdebug("[IMPORT-INBOX] Auto-match pending finalization: %s -> %s" % (filename, series.get("ComicName", "")))
 
 
-def _finalize_auto_import_group(files, series, confidence):
+def _finalize_auto_import_group(files, series, confidence, issue_id=None):
     """Move and register auto-matched inbox files through the finalization seam."""
     from types import SimpleNamespace
 
@@ -501,6 +566,7 @@ def _finalize_auto_import_group(files, series, confidence):
             imp_ids,
             series["ComicID"],
             series_name=series.get("ComicName"),
+            fallback_issue_id=issue_id,
             match_source="inbox-auto",
             match_confidence=confidence,
         )

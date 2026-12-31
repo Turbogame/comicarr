@@ -95,6 +95,18 @@ def _state_row(**overrides):
             },
         ),
         (
+            _state_row(status="Wanted", releaseDate="2027-01-01"),
+            "Active",
+            # Wanted before it is out: the ledger shows "Missing" as Wanted, and so do the counts.
+            {
+                "displayState": "Missing",
+                "acquisitionIntent": "policy",
+                "eligibilityReason": "future",
+                "monitored": True,
+                "eligible": False,
+            },
+        ),
+        (
             _state_row(status="Wanted"),
             "Paused",
             {"displayState": "Missing", "eligibilityReason": "paused", "eligible": False},
@@ -309,7 +321,7 @@ def _delete(ctx, location, delete_side_effect=None):
 
 def test_refresh_comic_includes_canonical_series_year(monkeypatch):
     refresh_thread = MagicMock()
-    monkeypatch.setattr(runtime.current(), "refresh_queue", SimpleNamespace(queue=[]))
+    monkeypatch.setattr(runtime.current(), "refresh_queue", queue.Queue())
     monkeypatch.setattr(add_workers, "queue_refreshes", refresh_thread)
     monkeypatch.setattr(
         series_service.series_queries,
@@ -833,6 +845,7 @@ def test_update_content_kind_leaves_location_when_manga_dest_missing(monkeypatch
         ("Berserk", "Berserk"),
         ("Batman: The Dark Knight", "Batman The Dark Knight"),
         ("Solo Leveling", "Solo Leveling"),
+        ("鬼滅の刃", "鬼滅の刃"),
     ],
 )
 def test_manga_series_location_uses_filesafe_name(name, expected_folder):

@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -45,7 +46,7 @@ log = logging.getLogger("comicarr")
 
 DISPLACED_SUFFIX = ".comicarr-displaced"
 
-# A copy is called this until it is complete.
+# A copy is called this until it is complete. It has no extension, so scans pass it by.
 UNFINISHED_PREFIX = ".comicarr-import-"
 _UNFINISHED_NAME = re.compile(re.escape(UNFINISHED_PREFIX) + "[0-9a-f]{32}")  # as `place_under_free_name` makes it
 
@@ -220,6 +221,16 @@ def _resolve_mode(config, purpose, multiple):
     return config.FILE_OPTS
 
 
+def imports_are_moved(config) -> bool:
+    """True when placing an imported file takes it out of the import folder."""
+    return _resolve_mode(config, Purpose.IMPORT, None) == "move"
+
+
+def downloads_are_moved(config) -> bool:
+    """True when placing a download in its series folder takes it out of the download folder."""
+    return _resolve_mode(config, Purpose.SERIES, None) == "move"
+
+
 def _resolve_softlink_type(config, purpose):
     if purpose in (Purpose.ONE_OFF, Purpose.ARC):
         if config.ARC_FILEOPS_SOFTLINK_RELATIVE is True:
@@ -282,11 +293,109 @@ def _copy2(source, destination):
     return destination
 
 
+def _swap_in(source, destination):
+    """Give `destination` the bytes of `source` in one step. False if that is not possible here.
+
+    A copy that stops half way, on a full disk or a kill, then leaves neither half a comic that
+    a rescan counts as downloaded nor a damaged earlier file.
+    """
+    existing = None
+    try:
+        existing = os.lstat(destination)
+        # A swap would part the names of one file, such as the hardlink in a story-arc folder.
+        if not stat.S_ISREG(existing.st_mode) or existing.st_nlink > 1:
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+
+    folder = os.path.dirname(destination)
+    fresh = os.path.join(folder, UNFINISHED_PREFIX + uuid.uuid4().hex)
+    _remove_unfinished_copies(folder)
+    try:
+        open(fresh, "x").close()
+    except OSError as e:
+        if e.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        # The folder takes no new file, but a file that is there may still be written to.
+        return False
+    try:
+        if not _cloned(source, fresh):
+            if existing is not None:
+                size, free = os.stat(source).st_size, shutil.disk_usage(folder).free
+                # An upgrade that only fits in place of the old file must not fail for that.
+                if free < size <= free + existing.st_size:
+                    return False
+            shutil.copyfile(source, fresh)
+        if existing is not None:
+            # Writing over the old file kept its owner. Windows has no `chown`.
+            with contextlib.suppress(OSError, AttributeError):
+                os.chown(fresh, existing.st_uid, existing.st_gid)
+        try:
+            os.replace(fresh, destination)
+            return True
+        except OSError as e:
+            # Another program may hold the old file open, or the share cannot rename.
+            log.warning("[PLACEMENT] Unable to rename the copy, so writing to %s itself: %s" % (destination, e))
+            return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(fresh)
+
+
+def _copy_whole(source, destination):
+    if not _swap_in(source, destination):
+        return _copy(source, destination)
+    # Only now, as some shares refuse this and the library has the file by then.
+    _keep_attributes(shutil.copymode, source, destination)
+    return destination
+
+
+def _copy2_whole(source, destination):
+    if not _swap_in(source, destination):
+        return _copy2(source, destination)
+    _keep_attributes(shutil.copystat, source, destination)
+    return destination
+
+
+def _keep_attributes(copy, source, destination):
+    """Give a complete copy the mode or times of its source. A share of another user refuses that."""
+    try:
+        copy(source, destination)
+    except PermissionError as e:
+        log.warning("[PLACEMENT] Unable to set the mode or times of %s: %s" % (destination, e))
+
+
+def _move_or_copy(source, destination):
+    """Move a file, or only copy it when it can't be removed. Returns whether it is still there.
+
+    A download that belongs to another user, or is mounted read-only, can be read
+    but not removed. The library has the comic then, so this is no failed import:
+    calling it one brought the same copy back at every scan.
+    """
+    complete = False
+
+    def copy(src, dst):
+        nonlocal complete
+        _copy2_whole(src, dst)
+        complete = True
+
+    try:
+        shutil.move(source, destination, copy_function=copy)
+    except OSError as e:
+        if not (complete and os.path.isfile(source) and os.path.isfile(destination)):
+            raise
+        log.warning("[PLACEMENT] %s is in the library, but %s can't be removed: %s" % (destination, source, e))
+        return True
+    return False
+
+
 def _apply(path, dst, *, purpose, mode, arc, softlink_type):
     """The legacy mechanics, preserved. Returns (effective_mode, source_survived, source_is_symlink)."""
     if mode == "copy" or (arc and mode in ("copy", "move")):
         try:
-            _copy(path, dst)
+            _copy_whole(path, dst)
         except Exception as e:
             log.error("[%s] error : %s" % (mode, e))
             _fail("copy failed: %s" % e, purpose=purpose, mode=mode, source=path, destination=dst, cause=e)
@@ -294,13 +403,17 @@ def _apply(path, dst, *, purpose, mode, arc, softlink_type):
 
     # Softlink recovery can copy back from dst only after a successful move.
     if mode == "move" or (mode == "softlink" and not arc):
+        stays = False
         try:
-            shutil.move(path, dst, copy_function=_copy2)
+            if mode == "move":
+                stays = _move_or_copy(path, dst)
+            else:
+                shutil.move(path, dst, copy_function=_copy2_whole)
         except Exception as e:
             log.error("[MOVE] error : %s" % e)
             _fail("move failed: %s" % e, purpose=purpose, mode=mode, source=path, destination=dst, cause=e)
         if mode == "move":
-            return "move", False, False
+            return ("copy", True, False) if stays else ("move", False, False)
 
     if mode == "hardlink":
         return _apply_hardlink(path, dst, purpose=purpose, mode=mode)
@@ -321,7 +434,7 @@ def _apply_hardlink(path, dst, *, purpose, mode):
                 "operation can complete. Intervention is required if you wish to continue using hardlinks." % e
             )
             try:
-                _copy(path, dst)
+                _copy_whole(path, dst)
             except Exception as copy_error:
                 log.error("[COPY] error : %s" % copy_error)
                 _fail(
@@ -379,10 +492,10 @@ def _apply_softlink(path, dst, *, purpose, mode, arc, softlink_type):
         )
         try:
             if arc:
-                _copy(path, dst)
+                _copy_whole(path, dst)
                 log.debug("Successfully copied file [" + path + " --> " + dst + "]")
             else:
-                _copy(dst, path)
+                _copy_whole(dst, path)
                 log.debug("Successfully copied file [" + dst + " --> " + path + "]")
         except Exception as copy_error:
             log.error("[COPY] error : %s" % copy_error)
@@ -407,7 +520,7 @@ def _place_displacing(source, destination, purpose, on_existing, *, mode, arc, s
     the database still reports the issue as Downloaded. A rename frees the
     destination for every mode and keeps the old file restorable.
     """
-    displaced = None
+    displaced = destination + DISPLACED_SUFFIX
     if os.path.lexists(destination):
         try:
             if os.path.samefile(source, destination):
@@ -415,7 +528,6 @@ def _place_displacing(source, destination, purpose, on_existing, *, mode, arc, s
         except OSError:
             pass
 
-        displaced = destination + DISPLACED_SUFFIX
         if os.path.lexists(displaced):
             log.warning("Replacing an orphaned displaced file: %s" % displaced)
         try:
@@ -429,6 +541,8 @@ def _place_displacing(source, destination, purpose, on_existing, *, mode, arc, s
                 destination=destination,
                 cause=e,
             )
+    elif not os.path.lexists(displaced):  # Else a process that was killed left the old file there.
+        displaced = None
 
     try:
         effective, survived, is_symlink = _apply(

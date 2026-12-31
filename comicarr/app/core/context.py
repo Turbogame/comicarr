@@ -117,6 +117,7 @@ class AppContext:
 
     ai_client: object = None
     ai_async_client: object = None
+    ai_model: object = None  # The model saved with the client above: during a save the config is ahead of it.
     ai_circuit_breaker: object = None
     ai_rate_limiter: object = None
 
@@ -137,11 +138,8 @@ class AppContext:
     use_utorrent: bool = False
     use_watchdir: bool = False
     # Search, pull-list and provider state the engines share.
-    search_tier_date: str = None
     pullnew: str = None
     pullbyfile: bool = False
-    current_weeknumber: str = None
-    current_year: str = None
     db_backfill: bool = False
     reqs: dict = field(default_factory=dict)
     # Maintenance mode (the --maintenance CLI and pending database conversions).
@@ -167,6 +165,8 @@ class AppContext:
     loglist: list = field(default_factory=list)
     ddl_queued: set = field(default_factory=set)
     ddl_stuck_notified: set = field(default_factory=set)
+    # Library folders whose disk or share seems to be gone (library/presence.py).
+    missing_libraries: set = field(default_factory=set)
     # (script, client) pairs for retired client-side scripts seen on a download
     # since start (downloads/retired_scripts.py).
     retired_scripts_seen: set = field(default_factory=set)

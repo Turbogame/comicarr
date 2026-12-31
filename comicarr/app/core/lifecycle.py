@@ -92,6 +92,12 @@ def _arm_release_check(job, last_run):
     job.modify(next_run_time=due)
 
 
+def _folder_monitor_is_on(config):
+    """Whether the Folder Monitor has a folder and an interval. An import from Mylar3 may have brought them."""
+    minutes = str(getattr(config, "DOWNLOAD_SCAN_INTERVAL", None))
+    return bool(getattr(config, "CHECK_FOLDER", None)) and minutes.isdigit() and int(minutes) > 0
+
+
 def _arm_ledger_sweep(job):
     """Clean the ledgers up once the start has settled, if the last sweep is a day old.
 
@@ -157,6 +163,20 @@ def _add_inflight_recheck():
         id=JOB_ID,
         trigger=IntervalTrigger(minutes=INTERVAL_MINUTES, timezone="UTC"),
         replace_existing=True,
+    )
+
+
+def _add_new_wanted_search():
+    """Schedule the search for issues that were marked Wanted since the last Auto-Search.
+
+    The job does nothing while Auto-Search is off.
+    """
+    from comicarr.app.search.new_wanted import INTERVAL_MINUTES, JOB_ID, run
+
+    return _add_recurring_job(
+        func=run,
+        id=JOB_ID,
+        trigger=IntervalTrigger(minutes=INTERVAL_MINUTES, timezone="UTC"),
     )
 
 
@@ -269,7 +289,10 @@ def initialize(config_file):
 
         try:
             from comicarr.app.acquisition.maintenance import refresh_runtime_state
+            from comicarr.app.system.migration import recover_interrupted_migration
 
+            if runtime.current().acquisition_schema_ready:
+                recover_interrupted_migration()
             refresh_runtime_state(runtime.current().config)
         except Exception as e:
             runtime.current().acquisition_workers_blocked = True
@@ -377,15 +400,6 @@ def initialize(config_file):
                     logger.fdebug("Metron search enabled but credentials not configured")
 
         initialize_metron_session()
-
-        todaydate = datetime.datetime.today()
-        runtime.current().current_weeknumber = todaydate.strftime("%U")
-        runtime.current().current_year = todaydate.strftime("%Y")
-
-        if runtime.current().search_tier_date is None:
-            STD = todaydate - timedelta(days=runtime.current().config.SEARCH_TIER_CUTOFF)
-            runtime.current().search_tier_date = STD.strftime("%Y-%m-%d")
-            logger.fdebug("Search tier date set to : %s" % runtime.current().search_tier_date)
 
         runtime.current().cv_url = "https://comicvine.gamespot.com/api/"
 
@@ -629,7 +643,7 @@ def resume_acquisition_runtime(config=None):
             "search": runtime.current().search_status,
             "weekly": runtime.current().weekly_status,
             "rss": runtime.current().rss_status,
-            "monitor": runtime.current().monitor_status,
+            "monitor": "Waiting" if _folder_monitor_is_on(config) else runtime.current().monitor_status,
             "importinbox": runtime.current().importinbox_status,
             "manga_sync": runtime.current().manga_sync_status,
         }
@@ -742,7 +756,7 @@ def start(ctx):
 
             set_runtime_field(ctx, "folder_watch", folder_watch.FolderWatch(fm))
 
-            from comicarr.app.imports import importinbox
+            from comicarr.app.imports import importinbox, inbox_watch
 
             importinbox_job = _add_recurring_job(
                 func=importinbox.run,
@@ -912,6 +926,7 @@ def start(ctx):
                         search_job.modify(next_run_time=search_diff)
 
             queue_schedule("search_queue", "start", ctx=ctx)
+            _add_new_wanted_search()
 
             if all(
                 [
@@ -953,6 +968,8 @@ def start(ctx):
                     "[DDL-HEALTH] DDL health check enabled, running every %s minutes"
                     % runtime.current().config.DDL_STUCK_CHECK_INTERVAL
                 )
+            else:
+                downloads_service.put_away_waiting_ddl()
 
             series_service.latestdate_fix()
 
@@ -1064,6 +1081,7 @@ def start(ctx):
                 logger.info("Background Schedulers successfully started...")
                 job_history.refresh_statuses()
                 folder_watch.grab_sent()
+                ctx.background_workers.start(inbox_watch.watch, name="INBOX-WATCH", daemon=True, drain=False)
             except Exception as e:
                 logger.info(e)
                 runtime.current().scheduler.print_jobs()
@@ -1234,9 +1252,8 @@ def queue_schedule(queuetype, mode, ctx=None):
                 return
             shutdown(get_pool("pp_pool"), queues.pp_queue, "post-processing queue")
 
-        if (queuetype == "ddl_queue") or mode == "shutdown":
-            if all([runtime.current().config.ENABLE_DDL is True, mode != "shutdown"]):
-                return
+        # Not when direct downloads are switched off: the worker looks at the switch between two files.
+        if mode == "shutdown":
             shutdown(get_pool("ddl_pool"), queues.ddl_queue, "DDL download queue")
 
 

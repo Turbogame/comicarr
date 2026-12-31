@@ -541,6 +541,8 @@ def test_a_mangadex_volume_accepts_any_edition(indexer):
 
 
 def test_an_automatic_search_is_snatched_and_imported_as_the_issue(indexer, client, tmp_path):
+    # A post of 2004 is taken last unless the server is known to reach back that far.
+    runtime.current().config.USENET_RETENTION = 20000
     indexer.titles = ["Example v06 (2004)", VOLUME_FIVE]
 
     found = search.searchforissue("i5")
@@ -1128,6 +1130,31 @@ def test_a_series_of_chapters_keeps_its_file_names(tmp_path, comic_id, how, want
     assert _rows(manga_volumes) == []
 
 
+@pytest.mark.parametrize("name", ["Example Vol. 2 (2019).cbz", "Example - Volume 02.cbz"])
+def test_a_rescan_keeps_an_imported_volume_apart_from_the_chapter(tmp_path, name):
+    """The file of volume 2 also marked chapter 2 as here."""
+    _add_series("md-901", rows=[("x2", "2")], MonitorMode="blended")
+    _set(issues, ChapterNumber="2")
+    record_volume("md-901", "2", "Downloaded", location=name)
+    [series] = [row for row in _rows(comics) if row["ComicID"] == "md-901"]
+
+    rescan_manga_series({**series, "ComicLocation": str(_download(tmp_path, name))})
+
+    assert [row["Status"] for row in _rows(issues) if row["IssueID"] == "x2"] == ["Wanted"]
+    assert [(row["VolumeNumber"], row["Status"]) for row in _rows(manga_volumes)] == [("2", "Downloaded")]
+
+
+def test_a_bare_number_becomes_a_chapter_when_the_series_is_set_to_chapters(tmp_path):
+    _add_series("md-901", rows=[("x2", "2")], MonitorMode="blended", BareNumberMode="chapters")
+    _set(issues, ChapterNumber="2")
+    record_volume("md-901", "2", "Downloaded", location="Example 2.cbz")
+    [series] = [row for row in _rows(comics) if row["ComicID"] == "md-901"]
+
+    rescan_manga_series({**series, "ComicLocation": str(_download(tmp_path, "Example 2.cbz"))})
+
+    assert [row["Status"] for row in _rows(issues) if row["IssueID"] == "x2"] == ["Downloaded"]
+
+
 # --- renaming ---------------------------------------------------------------
 
 
@@ -1346,7 +1373,7 @@ def test_a_new_name_never_replaces_another_file(tmp_path, renaming, name):
 
 
 @pytest.mark.parametrize("rename_files", [False, True])
-def test_a_scrambled_download_replaces_the_volume_only_when_renaming_is_off(tmp_path, rename_files):
+def test_a_scrambled_download_keeps_the_volume_that_is_there(tmp_path, rename_files):
     runtime.current().config.RENAME_FILES = rename_files
     folder = tmp_path / "manga" / "Example"
     folder.mkdir(parents=True)
@@ -1355,9 +1382,10 @@ def test_a_scrambled_download_replaces_the_volume_only_when_renaming_is_off(tmp_
 
     _import(_download(tmp_path, "abc123.pdf"), tmp_path)
 
-    # Under renaming the old copy may be a volume that came with another name.
-    placed = "Example v05 (another file).pdf" if rename_files else "Example v05.pdf"
-    assert _library_files(tmp_path) == sorted({placed, "Example v05.pdf"})
+    # The old copy may be a volume that came with another name.
+    placed = "Example v05 (another file).pdf"
+    assert _library_files(tmp_path) == sorted([placed, "Example v05.pdf"])
+    assert (folder / "Example v05.pdf").read_bytes() == b"the old copy"
     assert (folder / placed).read_bytes() != b"the old copy"
     assert _rows(issues)[0]["Location"] == placed
 
@@ -1399,6 +1427,28 @@ def test_a_release_called_like_the_new_name_replaces_nothing(tmp_path, renaming,
     _set(issues, Status="Wanted", Location=None)
     rescan_manga_series(_rows(comics)[0])
     assert _rows(issues)[0]["Status"] == "Downloaded"
+
+
+@pytest.mark.parametrize("how", ["move", "copy", "hardlink", "softlink"])
+def test_a_volume_that_came_along_does_not_replace_the_one_in_the_library(tmp_path, how):
+    runtime.current().config.FILE_OPTS = how
+    folder = tmp_path / "manga" / "Example"
+    folder.mkdir(parents=True)
+    _set(comics, ComicLocation=str(folder))
+    (folder / "Example v05.cbz").write_bytes(b"%PDFthe bigger book of the library")
+    download = tmp_path / "Example v04"
+    download.mkdir()
+    (download / "Example v04.cbz").write_bytes(b"%PDFvolume 4")
+    (download / "Example v05.cbz").write_bytes(b"%PDFsmaller")
+
+    _import(download, tmp_path)
+    _import(download, tmp_path)
+
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == {
+        "Example v04.cbz": b"%PDFvolume 4",
+        "Example v05.cbz": b"%PDFthe bigger book of the library",
+        "Example v05 (another file).cbz": b"%PDFsmaller",
+    }
 
 
 @pytest.mark.parametrize("how", ["copy", "hardlink", "softlink"])

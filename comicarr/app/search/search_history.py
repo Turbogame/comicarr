@@ -38,6 +38,7 @@ REASON_LABELS = {
     "rejected.pack_issue_absent": "packs without it",
     "rejected.size_below_min": "too small",
     "rejected.size_above_max": "too large",
+    "rejected.too_few_seeders": "too few seeders",
     "rejected.cover_only": "cover only",
     "rejected.before_reference_date": "too old",
     "rejected.book_type": "wrong format",

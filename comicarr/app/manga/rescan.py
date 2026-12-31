@@ -14,6 +14,7 @@ calls the rescan after add, so volume files must go through the manga parser.
 """
 
 import os
+import re
 
 from sqlalchemy import select
 
@@ -21,11 +22,15 @@ from comicarr.app.common.filesystem import without_torrent_copies
 from comicarr.app.core import db, logger
 from comicarr.app.core.tables import comics as t_comics
 from comicarr.app.core.tables import issues as t_issues
+from comicarr.app.core.tables import manga_volumes as t_volumes
 from comicarr.app.imports.scanutil import COMIC_EXTENSIONS
 from comicarr.app.manga.acquisition import comicvine_volume_number
+from comicarr.app.manga.manga_parser import outside_series_name
 from comicarr.app.manga.parse import folder_context, parse_in_series_context
 
 MANGA_EXTENSIONS = COMIC_EXTENSIONS
+
+_ENDS_IN_VOLUME = re.compile(r"(?<![^\W_])vol(?:ume)?\.?$", re.IGNORECASE)
 
 
 def list_manga_files(directory):
@@ -127,6 +132,13 @@ def mark_parsed_files_downloaded(comic_id, files, *, directory=None):
             except (TypeError, ValueError):
                 pass
 
+    # "Example Vol. 2" reads as the number 2. A file that was imported as volume 2 stays that volume.
+    imported = {
+        row["Location"]: row["VolumeNumber"]
+        for row in manga_volumes.volume_rows(comic_id)
+        if row["Location"] and row["Status"] in manga_volumes.COVERING
+    }
+
     count = 0
     volume_files = {}
     volume_paths = {}
@@ -136,6 +148,13 @@ def mark_parsed_files_downloaded(comic_id, files, *, directory=None):
         filename = os.path.basename(filepath)
         chapter_number = parsed.get("chapter_number")
         volume_number = normalize_volume_number(parsed.get("volume_number"))
+        if (
+            volume_number is None
+            and filename in imported
+            and imported[filename] == normalize_volume_number(chapter_number)
+            and _ENDS_IN_VOLUME.search(parsed.get("series_name") or "")
+        ):
+            chapter_number, volume_number = None, imported[filename]
         if is_volume_target(chapter_number, volume_number):
             volume_files.setdefault(volume_number, filename)
             volume_paths.setdefault(volume_number, []).append(filepath)
@@ -231,14 +250,58 @@ def _volume_sort_key(number):
         return (1, 0.0, str(number))
 
 
-def rescan_manga_series(series, *, directory=None):
-    """Walk the series folder and rematch files with the manga parser."""
+def _without_files_of_others(series, folder, paths):
+    """``paths`` without the files of another series in the same folder.
+
+    Every title without a Latin letter used to get the folder "(2016)", so
+    manga of one year may share it. A file is another's when that series has it
+    on record or is named by it, unless the file also names this series.
+    """
+    folder = os.path.normpath(folder or "")
+    if any(map(str.isalpha, os.path.basename(folder))):
+        return paths
+    others = db.select_all(
+        select(t_comics.c.ComicID, t_comics.c.ComicName, t_comics.c.AlternateSearch).where(
+            t_comics.c.ComicLocation.in_((folder, folder + os.sep)), t_comics.c.ComicID != series["ComicID"]
+        )
+    )
+    if not others:
+        return paths
+
+    def on_record(comic_ids):
+        return {
+            os.path.basename(row["Location"] or "")
+            for table in (t_issues, t_volumes)
+            for row in db.select_all(
+                select(table.c.Location).where(
+                    table.c.ComicID.in_(comic_ids), table.c.Status.in_(("Downloaded", "Archived"))
+                )
+            )
+        }
+
+    def is_named(rows, filename):
+        names = [name for row in rows for name in (row["ComicName"], *(row["AlternateSearch"] or "").split("##"))]
+        return any(outside_series_name(filename, name) != filename for name in names)
+
+    own = on_record([series["ComicID"]])
+    taken = on_record([row["ComicID"] for row in others])
+
+    def belongs(path):
+        name = os.path.basename(path)
+        return name in own or is_named([series], name) or not (name in taken or is_named(others, name))
+
+    return [path for path in paths if belongs(path)]
+
+
+def rescan_manga_series(series, *, directory=None, files=None):
+    """Walk the series folder, or take only ``files``, and rematch them with the manga parser."""
     folder = directory or (series or {}).get("ComicLocation")
     comic_id = (series or {}).get("ComicID")
     logger.info("[MANGA-RESCAN] Checking files for %s in %s" % ((series or {}).get("ComicName"), folder))
-    paths = list_manga_files(folder)
+    paths = list_manga_files(folder) if files is None else sorted(files)
     if not comic_id:
         return 0
+    paths = _without_files_of_others(series, folder, paths)
     issue_rows = db.select_all(select(t_issues).where(t_issues.c.ComicID == comic_id))
     parsed = parse_folder_files(series, paths, issues=issue_rows)
     return mark_parsed_files_downloaded(comic_id, parsed, directory=folder)

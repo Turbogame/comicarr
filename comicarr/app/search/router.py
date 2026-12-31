@@ -65,6 +65,7 @@ def search_comics(
         offset=request_body.get("offset"),
         sort=request_body.get("sort"),
         content_type=request_body.get("content_type"),
+        read=request_body.get("read"),
     )
 
     if isinstance(result, dict) and "error" in result:
@@ -213,6 +214,25 @@ def poll_interactive_search(
         return JSONResponse(status_code=404, content={"detail": "Interactive search session not found"})
 
 
+@router.delete("/interactive/{session_id}", dependencies=[Depends(require_session)])
+def stop_interactive_search(
+    session_id: str,
+    request: Request,
+    username: str = Depends(require_session),
+):
+    """Stop asking providers for a review that was closed. A finished one is left alone."""
+
+    try:
+        interactive_search.stop_search(
+            session_id=session_id,
+            actor=username,
+            browser_session=_session_identity(request, username),
+        )
+    except InteractiveSearchAuthorizationError:
+        pass  # It is already gone, or not this browser's to stop.
+    return {"success": True}
+
+
 @router.post(
     "/interactive/{session_id}/candidates/{candidate_id}/grab",
     dependencies=[Depends(require_session)],
@@ -245,7 +265,9 @@ async def grab_interactive_candidate(
     except InteractiveSearchExpired as e:
         return JSONResponse(status_code=410, content={"detail": str(e), "status": "expired"})
     except InteractiveSearchAuthorizationError:
-        return JSONResponse(status_code=404, content={"detail": "Release candidate not found"})
+        return JSONResponse(
+            status_code=404, content={"detail": "This release changed or is no longer listed. Choose it again."}
+        )
     except InteractiveCandidateConflict as e:
         return JSONResponse(status_code=409, content={"detail": str(e), "status": "conflict"})
     if result.get("success") is False:

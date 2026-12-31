@@ -7,7 +7,7 @@ import { ph, plural, t } from "@lingui/core/macro";
  * line (#427).
  */
 
-import type { RunCounts, Story, TimelineEvent } from "./types";
+import type { AttentionGroup, RunCounts, Story, TimelineEvent } from "./types";
 
 const REASON_LEXICON = (): Record<string, string> => ({
   downloader_unreachable: t`downloader unreachable`,
@@ -19,6 +19,7 @@ const REASON_LEXICON = (): Record<string, string> => ({
   ambiguous_issue: t`more than one issue matches this file`,
   bad_archive: t`the archive wouldn't open`,
   missing_metadata: t`the file carries no usable metadata`,
+  download_not_removed: t`it is in your library, but Comicarr may not delete the download, so that stays where it is`,
   path_conflict: t`a file already exists at the destination`,
   ignored_by_operator: t`you ignored this`,
   search_lock_held: t`another search was already running`,
@@ -30,13 +31,18 @@ const REASON_LEXICON = (): Record<string, string> => ({
   file_not_found: t`the comic file wasn't found`,
   metadata_write_failed: t`the metadata couldn't be written to the file`,
   rar_named_cbz: t`the file is a RAR archive named .cbz — rename it to .cbr to tag it`,
+  untaggable_format: t`PDF and 7-Zip files can't hold tags`,
+  no_pages: t`no pages were found in the file`,
+  rar_not_unpacked: t`Comicarr found no working program to unpack RAR files`,
+  comicvine_no_details: t`Comic Vine gave no details for this issue`,
   metatag_copy_failed: t`the tagged file couldn't be copied to the library`,
   cv_batch_limit: t`tagging this many issues would go over the Comic Vine batch limit`,
   nothing_to_search: t`no wanted issues to search for`,
   no_results: t`no results for any issue`,
+  download_limit_reached: t`the download limit of this indexer is reached, so Comicarr tries again later`,
   cancelled_by_operator: t`it was stopped on request`,
   pack_reversed: t`the pack had no usable download link`,
-  // Download failures. Same words as REASON_PHRASES in
+  // Download failures. Same words as REASON_PHRASES and DISPLAY_REASON_PHRASES in
   // comicarr/app/attention/_policy.py; check_fail_reason_registry.py compares them.
   downloaded_invalid_artifact_command: t`downloaded file failed post-process checks`,
   invalid_recovered_postprocess_command: t`recovered download has a bad post-process command`,
@@ -52,19 +58,29 @@ const REASON_LEXICON = (): Record<string, string> => ({
   done_signal_without_library_placement: t`download finished but was never imported into the library`,
   route_acceptance_missing_identity: t`the downloader accepted it without identifying it`,
   submission_outcome_unknown: t`submission result unknown — check the downloader`,
-  route_not_restart_safe: t`this route can't resume after a restart`,
-  download_failed_no_auto_handling: t`download failed and auto-handling is off`,
+  route_not_restart_safe: t`sent to a watch folder, where Comicarr can't follow it`,
+  download_failed_no_auto_handling: t`the download failed`,
+  download_failed_several_releases: t`three releases of this issue failed to download`,
+  download_failed_no_other_release: t`the download failed and no other release has turned up yet`,
   submission_rejected: t`the downloader rejected the submission`,
   recovery_attempts_exhausted: t`post-processing could not finish after several tries`,
+  ddl_interrupted_repeatedly: t`Comicarr stopped several times during this direct download`,
   no_matching_issue: t`no issue in the library matches the downloaded file`,
+  download_unreadable: t`the downloaded file is damaged or not a comic archive`,
   torrent_monitor_item_rejected: t`torrent monitor hit an unexpected error on this download`,
   nzb_monitor_item_rejected: t`NZB monitor hit an unexpected error on this download`,
   torrent_monitor_unreachable: t`torrent client was unreachable while the download was still in progress`,
   torrent_autosnatch_script_error: t`the auto-snatch script failed while retrieving a completed torrent`,
+  torrent_error: t`the torrent client reports an error for this torrent`,
+  torrent_no_progress: t`the torrent stopped moving, maybe because nobody shares it any more`,
+  torrent_removed: t`the torrent client no longer has this torrent, and it was never imported`,
   torrent_copy_failed: t`Comicarr couldn't copy the finished torrent, so it left its files alone`,
+  // Only Needs you shows this one: a rejection on a row with no release name.
+  untraceable_record: t`no release name was saved for this download, so there is nothing to import`,
   // Download failures Comicarr handles itself, so they never reach Needs you.
   download_gone: t`the downloader no longer has this download`,
   download_failed_researching: t`the download failed, so Comicarr is searching for another copy`,
+  download_failed_next_release: t`the download failed, so Comicarr is searching for another copy`,
   ddl_download_or_artifact_validation_failed: t`the direct download failed or its file didn't pass the checks`,
   "ddl-worker-rejected": t`the direct download hit an unexpected error`,
   ddl_stalled: t`the direct download stalled`,
@@ -77,6 +93,9 @@ const REASON_LEXICON = (): Record<string, string> => ({
 
 const unmappedReasonPhrase = () => t`something went wrong`;
 
+/** `UNMAPPED_REASON_PHRASE` in comicarr/app/attention/_policy.py. */
+const SERVER_UNMAPPED_PHRASE = "something went wrong";
+
 /** A stored code can carry a cause after a colon: `postprocess_error:OSError`. */
 function mappedReason(code: string): string | undefined {
   return new Map(Object.entries(REASON_LEXICON())).get(code.split(":", 1)[0]);
@@ -88,6 +107,20 @@ function mappedReason(code: string): string | undefined {
 export function reasonPhrase(code?: string | null): string | null {
   if (!code) return null;
   return mappedReason(code) ?? unmappedReasonPhrase();
+}
+
+/**
+ * Why a Needs you group stopped, in the reader's language. The server's own
+ * phrase is English; it only stands in for a code this build has no words for.
+ */
+export function attentionReason(
+  group: Pick<AttentionGroup, "base_reason" | "reason_phrase">,
+): string {
+  const known = mappedReason(group.base_reason ?? "");
+  if (known) return known;
+  return group.reason_phrase === SERVER_UNMAPPED_PHRASE
+    ? unmappedReasonPhrase()
+    : group.reason_phrase;
 }
 
 /**

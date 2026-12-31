@@ -10,7 +10,11 @@ import type { ScanResult } from "@/types";
 interface LibraryScanResultsProps {
   results: ScanResult[];
   scanId: string;
-  onConfirm: (scanId: string, selectedIds: string[]) => void;
+  onConfirm: (
+    scanId: string,
+    selectedIds: string[],
+    chosenFolders: Record<string, string>,
+  ) => void;
   isConfirming: boolean;
   type: "comic" | "manga";
 }
@@ -43,26 +47,71 @@ function reconciledLine(
       });
 }
 
+/** Two folders can have one name, below two publishers. */
+function folderKey(result: ScanResult): string {
+  return result.folder ?? result.series_name;
+}
+
+/** The series of these folders. Two folders can have one series. */
+function idsOf(results: ScanResult[]): string[] {
+  return [...new Set(results.map((r) => r.match!.comicid))];
+}
+
 export default function LibraryScanResults({
-  results,
+  results: scanResults,
   scanId,
   onConfirm,
   isConfirming,
   type,
 }: LibraryScanResultsProps) {
+  // The comicid that the person chose for a folder instead of the match.
+  const [chosen, setChosen] = useState<Record<string, string>>({});
+  const results = scanResults.map((result) => {
+    const choice = result.choices?.find(
+      (c) => c.comicid === chosen[folderKey(result)],
+    );
+    return choice && result.match
+      ? { ...result, match: { ...result.match, ...choice } }
+      : result;
+  });
   const matchedResults = results.filter(
     (r) => r.matched && r.match?.comicid && !r.already_in_library,
   );
   const reconciledResults = results.filter((r) => r.reconciled);
-  const [selectedIds, setSelectedIds] = useState<string[]>(
-    matchedResults.map((r) => r.match!.comicid),
-  );
+  // A match that may be another series of the same name waits for the person.
+  const certainIds = idsOf(matchedResults.filter((r) => !r.match!.unsure));
+  const [selectedIds, setSelectedIds] = useState<string[]>(certainIds);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset selection when server scan results change
-    setSelectedIds(matchedResults.map((r) => r.match!.comicid));
+    setSelectedIds(certainIds);
+    setChosen({});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [results]);
+  }, [scanResults]);
+
+  const choose = (result: ScanResult, comicId: string) => {
+    // Another folder can have the same match, and keeps it.
+    const previous = results.some(
+      (r) => r !== result && r.match?.comicid === result.match?.comicid,
+    )
+      ? undefined
+      : result.match?.comicid;
+    setChosen((prev) => ({ ...prev, [folderKey(result)]: comicId }));
+    setSelectedIds((prev) => [
+      ...prev.filter((id) => id !== previous && id !== comicId),
+      comicId,
+    ]);
+  };
+
+  const confirm = () => {
+    const chosenFolders = Object.fromEntries(
+      results
+        .filter((r) => chosen[folderKey(r)] && r.match)
+        .filter((r) => selectedIds.includes(r.match!.comicid))
+        .map((r) => [r.match!.comicid, r.folder ?? ""]),
+    );
+    onConfirm(scanId, selectedIds, chosenFolders);
+  };
 
   const toggleSelection = (comicId: string) => {
     setSelectedIds((prev) =>
@@ -73,21 +122,29 @@ export default function LibraryScanResults({
   };
 
   const selectAll = () => {
-    setSelectedIds(matchedResults.map((r) => r.match!.comicid));
+    setSelectedIds(idsOf(matchedResults));
   };
+
+  // "Select All" takes the guesses too.
+  const isGuess = (r: ScanResult) => r.match!.unsure && !chosen[folderKey(r)];
+  const settledIds = idsOf(matchedResults.filter((r) => !isGuess(r)));
+  const guesses = idsOf(matchedResults.filter(isGuess)).filter(
+    (id) => selectedIds.includes(id) && !settledIds.includes(id),
+  ).length;
 
   const deselectAll = () => {
     setSelectedIds([]);
   };
 
+  // Those that need a decision first, those without a match last.
+  const rank = (result: ScanResult) =>
+    !result.matched || !result.match?.comicid ? 2 : result.match.unsure ? 0 : 1;
+
   const importableResults = results
     .filter((r) => !r.already_in_library)
     .sort((left, right) => {
-      const leftIsMatched = Boolean(left.matched && left.match?.comicid);
-      const rightIsMatched = Boolean(right.matched && right.match?.comicid);
-
-      if (leftIsMatched !== rightIsMatched) {
-        return leftIsMatched ? -1 : 1;
+      if (rank(left) !== rank(right)) {
+        return rank(left) - rank(right);
       }
 
       return left.series_name.localeCompare(right.series_name, undefined, {
@@ -127,6 +184,14 @@ export default function LibraryScanResults({
               {t`(${ph({ count: selectedIds.length })} selected)`}
             </span>
           )}
+          {guesses > 0 && (
+            <span className="ms-2 font-medium text-foreground">
+              {plural(guesses, {
+                one: "# of them is a guess. Check its year first.",
+                other: "# of them are guesses. Check their years first.",
+              })}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" onClick={selectAll}>
@@ -137,7 +202,7 @@ export default function LibraryScanResults({
           </Button>
           <Button
             size="sm"
-            onClick={() => onConfirm(scanId, selectedIds)}
+            onClick={confirm}
             disabled={selectedIds.length === 0 || isConfirming}
           >
             <Check className="w-4 h-4 me-1" />
@@ -151,10 +216,14 @@ export default function LibraryScanResults({
           const comicId = result.match?.comicid;
           const isSelected = comicId ? selectedIds.includes(comicId) : false;
           const isSelectable = result.matched && !!comicId;
+          const isShared =
+            isSelected &&
+            matchedResults.filter((r) => r.match!.comicid === comicId).length >
+              1;
 
           return (
             <div
-              key={result.series_name}
+              key={folderKey(result)}
               className={`flex items-center gap-3 px-4 py-3 ${
                 isSelectable ? "hover:bg-muted/50 cursor-pointer" : "opacity-60"
               }`}
@@ -198,6 +267,47 @@ export default function LibraryScanResults({
                         {result.match.source}
                       </span>
                     )}
+                  </div>
+                )}
+                {result.match?.unsure && (
+                  <div className="text-sm text-muted-foreground mt-0.5">
+                    <Trans>
+                      Not certain. Select it if this is the right series.
+                    </Trans>
+                    {result.choices && (
+                      <select
+                        aria-label={t`Series for ${ph({ series_name: result.series_name })}`}
+                        className="mt-1 block h-8 max-w-full rounded-control border border-border-strong bg-surface-2 px-2 text-foreground"
+                        value={comicId}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={(event) => choose(result, event.target.value)}
+                      >
+                        {result.choices.map((choice) => (
+                          <option key={choice.comicid} value={choice.comicid}>
+                            {[
+                              choice.year
+                                ? `${choice.name} (${choice.year})`
+                                : choice.name,
+                              choice.publisher,
+                              plural(Number(choice.issues) || 0, {
+                                one: "# issue",
+                                other: "# issues",
+                              }),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
+                {isShared && (
+                  <div className="text-sm text-foreground mt-0.5">
+                    <Trans>
+                      More than one folder is set to this series. Only one of
+                      them will be used.
+                    </Trans>
                   </div>
                 )}
                 {result.error && (

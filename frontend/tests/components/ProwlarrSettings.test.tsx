@@ -184,4 +184,25 @@ describe("Prowlarr settings", () => {
       screen.queryByRole("checkbox", { name: /include usenet indexers/i }),
     ).toBeNull();
   });
+
+  it("changes the minimum of seeders and shows why a number is refused", async () => {
+    const changes: unknown[] = [];
+    render(
+      createElement(ProwlarrSettings, {
+        config: {},
+        formData: { prowlarr_minimum_seeders: 0 },
+        errors: { prowlarr_minimum_seeders: "Not that number" },
+        onChange: (key, value) => changes.push([key, value]),
+      }),
+    );
+    const user = userEvent.setup();
+
+    await user.type(
+      screen.getByRole("spinbutton", { name: /Minimum seeders/ }),
+      "4",
+    );
+
+    expect(changes.at(-1)).toEqual(["prowlarr_minimum_seeders", 4]);
+    expect(screen.getByText("Not that number")).toBeTruthy();
+  });
 });

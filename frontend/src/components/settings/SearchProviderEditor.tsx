@@ -14,6 +14,7 @@ import { useToast } from "@/components/ui/toast";
 import { useUpdateSearchProviders } from "@/hooks/useConfig";
 import { apiRequest } from "@/lib/api";
 import { httpOrigin } from "@/lib/httpOrigin";
+import { minimumSeedersHelp } from "@/lib/settingValues";
 import type {
   NewznabProvider,
   SearchProviderKind,
@@ -31,6 +32,7 @@ type EditableProvider = {
   api_key_set: boolean;
   api_key: string;
   rss_uid?: string;
+  minimum_seeders?: number;
 };
 
 type IndexerTestResult = {
@@ -120,7 +122,7 @@ function blankProvider(kind: SearchProviderKind): EditableProvider {
     enabled: true,
     api_key_set: false,
     api_key: "",
-    ...(kind === "newznab" ? { rss_uid: "1" } : {}),
+    ...(kind === "newznab" ? { rss_uid: "1" } : { minimum_seeders: 1 }),
   };
 }
 
@@ -220,6 +222,18 @@ export function SearchProviderEditor({
       addToast({
         type: "error",
         message: t`Each indexer needs a name, URL, and API key.`,
+      });
+      return;
+    }
+    if (
+      providers.some(
+        ({ minimum_seeders = 0 }) =>
+          !Number.isInteger(minimum_seeders) || minimum_seeders < 0,
+      )
+    ) {
+      addToast({
+        type: "error",
+        message: t`Minimum seeders must be a whole number, 0 or more.`,
       });
       return;
     }
@@ -365,7 +379,19 @@ export function SearchProviderEditor({
                         </Trans>
                       }
                     />
-                  ) : null}
+                  ) : (
+                    <SettingField
+                      dense
+                      label={t`Minimum seeders`}
+                      type="number"
+                      min={0}
+                      value={provider.minimum_seeders}
+                      onChange={(minimum_seeders) =>
+                        updateProvider(index, { minimum_seeders })
+                      }
+                      helpText={minimumSeedersHelp()}
+                    />
+                  )}
                 </div>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2">
                   <SettingField
